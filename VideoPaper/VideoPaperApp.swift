@@ -137,6 +137,11 @@ struct VideoPaperApp: App {
             openMainWindow()
         }
 
+        Button("Open ~/VideoPaper Folder") {
+            let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "VideoPaper", directoryHint: .isDirectory)
+            NSWorkspace.shared.open(folder)
+        }
+
         Button("Open Wallpaper Settings…") {
             coordinator.openWallpaperSettings()
         }

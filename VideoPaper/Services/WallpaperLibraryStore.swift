@@ -32,18 +32,15 @@ actor WallpaperLibraryStore {
         if let baseDirectoryURL {
             self.baseDirectoryURL = baseDirectoryURL
         } else {
-            guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-                throw WallpaperLibraryError.missingAppSupportDirectory
-            }
-            let bundleID = Bundle.main.bundleIdentifier ?? "com.deandre.VideoPaper"
-            self.baseDirectoryURL = appSupport.appending(path: bundleID, directoryHint: .isDirectory)
+            self.baseDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "VideoPaper", directoryHint: .isDirectory)
         }
         try Self.ensureDirectories(at: self.baseDirectoryURL)
     }
 
     private static func ensureDirectories(at base: URL) throws {
         let fm = FileManager.default
-        for sub in ["videos", "thumbnails", "tmp", "backups"] {
+        for sub in ["videos", "thumbnails", "sources", "tmp", "backups"] {
             try fm.createDirectory(at: base.appending(path: sub, directoryHint: .isDirectory), withIntermediateDirectories: true)
         }
     }
