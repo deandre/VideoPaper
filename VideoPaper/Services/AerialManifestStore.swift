@@ -34,8 +34,14 @@ actor AerialManifestStore {
     static let customSubcategoryID = "9A5F3E2D-0C8B-4D7E-9F6A-2B3C4D5E6F70"
     static let customCategoryName = "Custom Videos"
 
+    static let aerialDefaultsSuite = "com.apple.wallpaper.aerial"
+    static let forceLocalKey = "AerialManifestForceLocal"
+    static let localPathOverrideKey = "AerialManifestLocalPathOverride"
+    static let bundledManifestURL = URL(fileURLWithPath: "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/Resources/entries.json")
+
     let aerialsRootURL: URL
     let backupManifestURL: URL?
+    let manageSystemDefaults: Bool
 
     var manifestURL: URL {
         aerialsRootURL.appending(path: "manifest/entries.json")
@@ -49,12 +55,18 @@ actor AerialManifestStore {
         aerialsRootURL.appending(path: "thumbnails", directoryHint: .isDirectory)
     }
 
-    init(aerialsRootURL: URL? = nil, backupManifestURL: URL? = nil) {
+    init(
+        aerialsRootURL: URL? = nil,
+        backupManifestURL: URL? = nil,
+        manageSystemDefaults: Bool? = nil
+    ) {
         if let aerialsRootURL {
             self.aerialsRootURL = aerialsRootURL
+            self.manageSystemDefaults = manageSystemDefaults ?? false
         } else {
             self.aerialsRootURL = FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: "Library/Application Support/com.apple.wallpaper/aerials", directoryHint: .isDirectory)
+            self.manageSystemDefaults = manageSystemDefaults ?? true
         }
         self.backupManifestURL = backupManifestURL
     }
@@ -88,6 +100,15 @@ actor AerialManifestStore {
                 return true
             }
             if !fm.fileExists(atPath: thumbnailsFolderURL.appending(path: wp.thumbnailFileName).path) {
+                return true
+            }
+        }
+
+        if manageSystemDefaults {
+            let defaults = UserDefaults(suiteName: Self.aerialDefaultsSuite)
+            let forceLocal = defaults?.bool(forKey: Self.forceLocalKey) ?? false
+            let overridePath = defaults?.string(forKey: Self.localPathOverrideKey)
+            if !forceLocal || overridePath != manifestURL.path {
                 return true
             }
         }
@@ -211,10 +232,35 @@ actor AerialManifestStore {
         // 4. Write entries.json atomically
         let jsonData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
         try jsonData.write(to: manifestURL, options: .atomic)
+
+        // 5. Point macOS 27+ WallpaperAerialsExtension at our local manifest when custom wallpapers exist
+        //    (otherwise it falls back to its bundled read-only Resources/entries.json whenever Apple's CDN returns 404).
+        if manageSystemDefaults {
+            updateSystemAerialDefaults(hasCustomWallpapers: !sortedSources.isEmpty)
+        }
+    }
+
+    private func updateSystemAerialDefaults(hasCustomWallpapers: Bool) {
+        guard let defaults = UserDefaults(suiteName: Self.aerialDefaultsSuite) else { return }
+        if hasCustomWallpapers {
+            defaults.set(true, forKey: Self.forceLocalKey)
+            defaults.set(manifestURL.path, forKey: Self.localPathOverrideKey)
+        } else {
+            defaults.removeObject(forKey: Self.forceLocalKey)
+            defaults.removeObject(forKey: Self.localPathOverrideKey)
+        }
+        defaults.synchronize()
     }
 
     private func readRawManifest() throws -> [String: Any] {
-        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: manifestURL.path),
+           manageSystemDefaults,
+           fm.fileExists(atPath: Self.bundledManifestURL.path) {
+            try fm.createDirectory(at: manifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: Self.bundledManifestURL, to: manifestURL)
+        }
+        guard fm.fileExists(atPath: manifestURL.path) else {
             throw AerialManifestError.manifestNotFound(manifestURL)
         }
         let data = try Data(contentsOf: manifestURL)
