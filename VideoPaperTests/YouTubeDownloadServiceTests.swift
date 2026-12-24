@@ -129,6 +129,34 @@ struct YouTubeDownloadServiceTests {
         #expect(store.load() == .cookiesFile("/Users/me/VideoPaper/cookies.txt"))
     }
 
+    @Test func discoversHeliumProfilesFromLocalState() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appending(path: "VPHeliumTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let p3 = tempRoot.appending(path: "Profile 3", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: p3, withIntermediateDirectories: true)
+        try Data().write(to: p3.appending(path: "Cookies"))
+
+        let localState = """
+        {
+          "profile": {
+            "info_cache": {
+              "Profile 3": { "name": "Personal" },
+              "Profile 4": { "name": "Work" }
+            }
+          }
+        }
+        """
+        try localState.data(using: .utf8)!.write(to: tempRoot.appending(path: "Local State"))
+
+        let browsers = YouTubeCookieSource.discoverInstalledBrowsers(heliumRootURL: tempRoot)
+        let heliumPersonal = try #require(browsers.first { $0.label == "Helium (Personal)" })
+        #expect(heliumPersonal.id == "chromium:\(p3.path)")
+        // Profile 4 has no Cookies file so it should be skipped
+        #expect(!browsers.contains { $0.label == "Helium (Work)" })
+    }
+
     @Test func subprocessStreamingAndCancellationOffline() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appending(path: "VPYtSubprocTest-\(UUID().uuidString)", directoryHint: .isDirectory)

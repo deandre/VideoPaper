@@ -86,6 +86,35 @@ enum YouTubeCookieSource: Sendable, Codable, Equatable, Hashable {
         ("vivaldi", "Vivaldi")
     ]
 
+    static func discoverInstalledBrowsers(
+        heliumRootURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support/net.imput.helium", directoryHint: .isDirectory)
+    ) -> [(id: String, label: String)] {
+        var result: [(id: String, label: String)] = []
+
+        // Auto-discover Helium Chromium profiles (e.g. "Helium (Personal)", "Helium (Work)")
+        let localStateURL = heliumRootURL.appending(path: "Local State")
+        if let data = try? Data(contentsOf: localStateURL),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let profile = root["profile"] as? [String: Any],
+           let infoCache = profile["info_cache"] as? [String: [String: Any]] {
+            let discovered = infoCache.compactMap { folder, meta -> (id: String, label: String)? in
+                let profileDir = heliumRootURL.appending(path: folder)
+                guard FileManager.default.fileExists(atPath: profileDir.appending(path: "Cookies").path) else {
+                    return nil
+                }
+                let displayName = (meta["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (displayName?.isEmpty == false) ? "Helium (\(displayName!))" : "Helium (\(folder))"
+                return (id: "chromium:\(profileDir.path)", label: label)
+            }
+            .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+            result.append(contentsOf: discovered)
+        }
+
+        result.append(contentsOf: supportedBrowsers)
+        return result
+    }
+
     var ytDlpArguments: [String] {
         switch self {
         case .none:
@@ -363,7 +392,7 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
         let result = try await runProcess(
             executableURL: ytDlp,
             arguments: args,
-            timeoutSeconds: 20,
+            timeoutSeconds: cookieSource == .none ? 20 : 60,
             onStdoutLine: nil
         )
 

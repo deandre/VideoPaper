@@ -30,6 +30,7 @@ struct ImportYouTubeSheet: View {
     @State private var fetchTask: Task<Void, Never>?
     @State private var isShowingCookiesFilePicker = false
     @State private var cookieMode: CookiePickerMode = .none
+    @State private var availableBrowsers: [(id: String, label: String)] = []
 
     private enum CookiePickerMode: Hashable {
         case none
@@ -105,7 +106,7 @@ struct ImportYouTubeSheet: View {
                 HStack(spacing: 8) {
                     Picker("Cookies", selection: $cookieMode) {
                         Text("None").tag(CookiePickerMode.none)
-                        ForEach(YouTubeCookieSource.supportedBrowsers, id: \.id) { browser in
+                        ForEach(availableBrowsers, id: \.id) { browser in
                             Text(browser.label).tag(CookiePickerMode.browser(browser.id))
                         }
                         Text("cookies.txt File…").tag(CookiePickerMode.cookiesFile)
@@ -138,7 +139,7 @@ struct ImportYouTubeSheet: View {
                         .controlSize(.small)
                     }
                 }
-                Text("For Helium or custom Chromium profiles, export cookies.txt (e.g. via \"Get cookies.txt LOCALLY\") or save to ~/VideoPaper/cookies.txt.")
+                Text("Click \"Always Allow\" if macOS prompts for Keychain access to your browser's Safe Storage.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -260,6 +261,7 @@ struct ImportYouTubeSheet: View {
         .frame(width: 480)
         .onAppear {
             hasYtDlp = coordinator.isYtDlpAvailable()
+            availableBrowsers = YouTubeCookieSource.discoverInstalledBrowsers()
             switch coordinator.youTubeCookieSource {
             case .none: cookieMode = .none
             case .browser(let name): cookieMode = .browser(name)
