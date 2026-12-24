@@ -6,6 +6,7 @@
 import SwiftUI
 import AppKit
 import CoreMedia
+import UniformTypeIdentifiers
 
 struct ImportYouTubeSheet: View {
     let coordinator: WallpaperCoordinator
@@ -27,6 +28,14 @@ struct ImportYouTubeSheet: View {
     @State private var validatedURL: URL?
     @State private var errorMessage: String?
     @State private var fetchTask: Task<Void, Never>?
+    @State private var isShowingCookiesFilePicker = false
+    @State private var cookieMode: CookiePickerMode = .none
+
+    private enum CookiePickerMode: Hashable {
+        case none
+        case browser(String)
+        case cookiesFile
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -87,6 +96,51 @@ struct ImportYouTubeSheet: View {
                     }
                     .disabled(!hasYtDlp || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isFetching)
                 }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Authentication (Cookies)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Picker("Cookies", selection: $cookieMode) {
+                        Text("None").tag(CookiePickerMode.none)
+                        ForEach(YouTubeCookieSource.supportedBrowsers, id: \.id) { browser in
+                            Text(browser.label).tag(CookiePickerMode.browser(browser.id))
+                        }
+                        Text("cookies.txt File…").tag(CookiePickerMode.cookiesFile)
+                    }
+                    .labelsHidden()
+                    .onChange(of: cookieMode) { _, newMode in
+                        switch newMode {
+                        case .none:
+                            coordinator.setYouTubeCookieSource(.none)
+                        case .browser(let name):
+                            coordinator.setYouTubeCookieSource(.browser(name))
+                        case .cookiesFile:
+                            if case .cookiesFile = coordinator.youTubeCookieSource {
+                                // Keep existing file
+                            } else {
+                                isShowingCookiesFilePicker = true
+                            }
+                        }
+                    }
+
+                    if case .cookiesFile(let path) = coordinator.youTubeCookieSource {
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Button("Choose…") {
+                            isShowingCookiesFilePicker = true
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                Text("For Helium or custom Chromium profiles, export cookies.txt (e.g. via \"Get cookies.txt LOCALLY\") or save to ~/VideoPaper/cookies.txt.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if isFetching {
@@ -206,6 +260,27 @@ struct ImportYouTubeSheet: View {
         .frame(width: 480)
         .onAppear {
             hasYtDlp = coordinator.isYtDlpAvailable()
+            switch coordinator.youTubeCookieSource {
+            case .none: cookieMode = .none
+            case .browser(let name): cookieMode = .browser(name)
+            case .cookiesFile: cookieMode = .cookiesFile
+            }
+        }
+        .fileImporter(
+            isPresented: $isShowingCookiesFilePicker,
+            allowedContentTypes: [.plainText, .data]
+        ) { result in
+            switch result {
+            case .success(let url):
+                coordinator.setYouTubeCookieSource(.cookiesFile(url.path))
+                cookieMode = .cookiesFile
+            case .failure:
+                if case .cookiesFile = coordinator.youTubeCookieSource {
+                    // keep previous
+                } else {
+                    cookieMode = .none
+                }
+            }
         }
         .onDisappear {
             fetchTask?.cancel()

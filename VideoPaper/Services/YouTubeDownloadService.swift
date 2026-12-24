@@ -72,13 +72,70 @@ enum YouTubeDownloadError: LocalizedError, Sendable, Equatable {
     }
 }
 
+enum YouTubeCookieSource: Sendable, Codable, Equatable, Hashable {
+    case none
+    case browser(String)
+    case cookiesFile(String)
+
+    static let supportedBrowsers: [(id: String, label: String)] = [
+        ("safari", "Safari"),
+        ("chrome", "Google Chrome"),
+        ("brave", "Brave"),
+        ("firefox", "Firefox"),
+        ("edge", "Microsoft Edge"),
+        ("vivaldi", "Vivaldi")
+    ]
+
+    var ytDlpArguments: [String] {
+        switch self {
+        case .none:
+            return []
+        case .browser(let name):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : ["--cookies-from-browser", trimmed]
+        case .cookiesFile(let path):
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : ["--cookies", trimmed]
+        }
+    }
+}
+
+final class YouTubeCookieSettingsStore {
+    private static let key = "com.deandre.VideoPaper.youtubeCookieSource"
+    private let userDefaults: UserDefaults
+
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+    }
+
+    func load() -> YouTubeCookieSource {
+        if let data = userDefaults.data(forKey: Self.key),
+           let decoded = try? JSONDecoder().decode(YouTubeCookieSource.self, from: data) {
+            return decoded
+        }
+        let defaultCookiesPath = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "VideoPaper/cookies.txt").path
+        if FileManager.default.fileExists(atPath: defaultCookiesPath) {
+            return .cookiesFile(defaultCookiesPath)
+        }
+        return .none
+    }
+
+    func save(_ source: YouTubeCookieSource) {
+        if let data = try? JSONEncoder().encode(source) {
+            userDefaults.set(data, forKey: Self.key)
+        }
+    }
+}
+
 protocol YouTubeDownloading: Sendable {
     func locateYtDlp() -> URL?
     func locateFFmpeg() -> URL?
-    func fetchMetadata(for url: URL) async throws -> YouTubeVideoMetadata
+    func fetchMetadata(for url: URL, cookieSource: YouTubeCookieSource) async throws -> YouTubeVideoMetadata
     func download(
         url: URL,
         maxHeight: Int,
+        cookieSource: YouTubeCookieSource,
         outputDirectory: URL,
         onProgress: (@Sendable (Double?) -> Void)?
     ) async throws -> URL
@@ -267,6 +324,9 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
         if lower.contains("sign in to confirm your age") || lower.contains("age-restricted") {
             return .videoUnavailable("This YouTube video is age-restricted and requires sign-in.")
         }
+        if lower.contains("not a bot") || lower.contains("sign in to confirm you") {
+            return .videoUnavailable("YouTube requested sign-in verification. Select a browser or cookies.txt under Authentication below.")
+        }
         if lower.contains("not made this video available in your country") || lower.contains("geo") {
             return .videoUnavailable("This YouTube video is geo-restricted in your region.")
         }
@@ -285,19 +345,20 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
     }
 
     @concurrent
-    func fetchMetadata(for url: URL) async throws -> YouTubeVideoMetadata {
+    func fetchMetadata(for url: URL, cookieSource: YouTubeCookieSource = .none) async throws -> YouTubeVideoMetadata {
         guard let ytDlp = locateYtDlp() else {
             throw YouTubeDownloadError.ytDlpNotInstalled
         }
 
-        let args = [
+        var args = [
             "--dump-single-json",
             "--no-playlist",
             "--no-warnings",
             "--skip-download",
-            "--color", "never",
-            url.absoluteString
+            "--color", "never"
         ]
+        args.append(contentsOf: cookieSource.ytDlpArguments)
+        args.append(url.absoluteString)
 
         let result = try await runProcess(
             executableURL: ytDlp,
@@ -316,6 +377,7 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
     func download(
         url: URL,
         maxHeight: Int,
+        cookieSource: YouTubeCookieSource = .none,
         outputDirectory: URL,
         onProgress: (@Sendable (Double?) -> Void)?
     ) async throws -> URL {
@@ -334,6 +396,7 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
             "-f", Self.formatSelector(maxHeight: maxHeight),
             "-o", template
         ]
+        args.append(contentsOf: cookieSource.ytDlpArguments)
         if let ffmpeg = locateFFmpeg() {
             args.append(contentsOf: ["--ffmpeg-location", ffmpeg.deletingLastPathComponent().path])
         }

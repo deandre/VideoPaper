@@ -33,11 +33,13 @@ final class WallpaperCoordinator {
     private(set) var isDesktopActivelyPlaying = false
     private(set) var isUserPaused = false
     private(set) var launchAtLoginEnabled: Bool
+    private(set) var youTubeCookieSource: YouTubeCookieSource
 
     private let libraryStore: WallpaperLibraryStore
     private let manifestStore: AerialManifestStore
     private let desktopPlayback: any DesktopPlaybackControlling
     private let settingsStore: DesktopPlaybackSettingsStore
+    private let cookieSettingsStore: YouTubeCookieSettingsStore
     private let policyMonitor: DesktopPlaybackPolicyMonitor?
     private let launchAgentManager: LaunchAgentManager
     private let youTubeDownloader: any YouTubeDownloading
@@ -75,6 +77,7 @@ final class WallpaperCoordinator {
         manifestStore: AerialManifestStore? = nil,
         desktopPlayback: (any DesktopPlaybackControlling)? = nil,
         settingsStore: DesktopPlaybackSettingsStore = DesktopPlaybackSettingsStore(),
+        cookieSettingsStore: YouTubeCookieSettingsStore = YouTubeCookieSettingsStore(),
         policyMonitor: DesktopPlaybackPolicyMonitor? = nil,
         enablePolicyMonitor: Bool = true,
         launchAgentManager: LaunchAgentManager = LaunchAgentManager(),
@@ -96,6 +99,7 @@ final class WallpaperCoordinator {
         self.manifestStore = manifestStore ?? AerialManifestStore(backupManifestURL: resolvedLibrary.backupManifestURL())
         self.desktopPlayback = desktopPlayback ?? DesktopPlaybackController()
         self.settingsStore = settingsStore
+        self.cookieSettingsStore = cookieSettingsStore
         self.policyMonitor = policyMonitor ?? (enablePolicyMonitor ? DesktopPlaybackPolicyMonitor() : nil)
         self.launchAgentManager = launchAgentManager
         self.youTubeDownloader = youTubeDownloader
@@ -104,6 +108,7 @@ final class WallpaperCoordinator {
         }
 
         self.desktopPlaybackSettings = settingsStore.load()
+        self.youTubeCookieSource = cookieSettingsStore.load()
         self.launchAtLoginEnabled = launchAgentManager.isEnabled
     }
 
@@ -256,8 +261,13 @@ final class WallpaperCoordinator {
         youTubeDownloader.locateYtDlp() != nil
     }
 
+    func setYouTubeCookieSource(_ source: YouTubeCookieSource) {
+        youTubeCookieSource = source
+        cookieSettingsStore.save(source)
+    }
+
     func fetchYouTubeMetadata(for url: URL) async throws -> YouTubeVideoMetadata {
-        try await youTubeDownloader.fetchMetadata(for: url)
+        try await youTubeDownloader.fetchMetadata(for: url, cookieSource: youTubeCookieSource)
     }
 
     func startImport(
@@ -403,6 +413,7 @@ final class WallpaperCoordinator {
             let downloadedURL = try await youTubeDownloader.download(
                 url: url,
                 maxHeight: qualityPreset.rawValue,
+                cookieSource: youTubeCookieSource,
                 outputDirectory: staging,
                 onProgress: { [weak self] fraction in
                     Task { @MainActor [weak self] in

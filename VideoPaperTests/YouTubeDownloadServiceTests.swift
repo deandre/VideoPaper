@@ -110,6 +110,23 @@ struct YouTubeDownloadServiceTests {
 
         let geo = YouTubeDownloadService.mapStderrToError("ERROR: The uploader has not made this video available in your country", exitCode: 1)
         #expect(geo == .videoUnavailable("This YouTube video is geo-restricted in your region."))
+
+        let bot = YouTubeDownloadService.mapStderrToError("ERROR: [youtube] PVGVoT339-c: Sign in to confirm you're not a bot.", exitCode: 1)
+        #expect(bot == .videoUnavailable("YouTube requested sign-in verification. Select a browser or cookies.txt under Authentication below."))
+    }
+
+    @Test func cookieSourceGeneratesExpectedYtDlpArgumentsAndPersists() throws {
+        #expect(YouTubeCookieSource.none.ytDlpArguments == [])
+        #expect(YouTubeCookieSource.browser("safari").ytDlpArguments == ["--cookies-from-browser", "safari"])
+        #expect(YouTubeCookieSource.cookiesFile("/tmp/cookies.txt").ytDlpArguments == ["--cookies", "/tmp/cookies.txt"])
+
+        let suite = "com.deandre.VideoPaperCookieTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = YouTubeCookieSettingsStore(userDefaults: defaults)
+        store.save(.cookiesFile("/Users/me/VideoPaper/cookies.txt"))
+        #expect(store.load() == .cookiesFile("/Users/me/VideoPaper/cookies.txt"))
     }
 
     @Test func subprocessStreamingAndCancellationOffline() async throws {
