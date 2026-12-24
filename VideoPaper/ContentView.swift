@@ -114,12 +114,13 @@ struct ContentView: View {
             }
         }
         .sheet(item: $pendingImportRequest) { request in
-            ImportVideoSheet(request: request, coordinator: coordinator) { name, preset, timeRange in
+            ImportVideoSheet(request: request, coordinator: coordinator) { name, preset, timeRange, autoCrop in
                 coordinator.startImport(
                     sourceURL: request.sourceURL,
                     name: name,
                     loopPreset: preset,
                     timeRange: timeRange,
+                    autoCropBlackBars: autoCrop,
                     replacingWallpaperID: request.replacingWallpaperID
                 ) { newID in
                     withAnimation {
@@ -130,7 +131,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $isShowingYouTubeSheet) {
-            ImportYouTubeSheet(coordinator: coordinator) { url, metadata, name, quality, trimRange, loopPreset, keepSource in
+            ImportYouTubeSheet(coordinator: coordinator) { url, metadata, name, quality, trimRange, loopPreset, keepSource, autoCrop in
                 coordinator.startYouTubeImport(
                     url: url,
                     metadata: metadata,
@@ -138,7 +139,8 @@ struct ContentView: View {
                     qualityPreset: quality,
                     timeRange: trimRange,
                     loopPreset: loopPreset,
-                    keepSourceFile: keepSource
+                    keepSourceFile: keepSource,
+                    autoCropBlackBars: autoCrop
                 ) { newID in
                     withAnimation {
                         inspectedWallpaperID = newID

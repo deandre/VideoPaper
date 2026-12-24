@@ -20,8 +20,8 @@ struct VideoCompatibilityReport: Sendable, Equatable {
         hasTemporalSampleGroups && is10BitHEVC
     }
 
-    func needsEncoding(for preset: LoopPaddingPreset, hasTrimRange: Bool = false) -> Bool {
-        if hasTrimRange { return true }
+    func needsEncoding(for preset: LoopPaddingPreset, hasTrimRange: Bool = false, hasCropRect: Bool = false) -> Bool {
+        if hasTrimRange || hasCropRect { return true }
         if !isFullyCompatible { return true }
         if preset.loopCount(for: durationSeconds) > 1 { return true }
         return false

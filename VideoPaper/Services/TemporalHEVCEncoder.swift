@@ -64,6 +64,7 @@ struct TemporalHEVCEncoder: Sendable {
         outputURL: URL,
         loopPreset: LoopPaddingPreset,
         timeRange: CMTimeRange? = nil,
+        cropRect: CGRect? = nil,
         explicitLoopCount: Int? = nil,
         skipDiskSpaceCheck: Bool = false,
         onProgress: (@Sendable (Double) -> Void)? = nil
@@ -113,15 +114,43 @@ struct TemporalHEVCEncoder: Sendable {
         let rawWidth = Int(abs(transformedRect.width).rounded())
         let rawHeight = Int(abs(transformedRect.height).rounded())
 
+        let sanitizedCrop: CGRect?
+        if let cropRect,
+           cropRect.width >= 16,
+           cropRect.height >= 16,
+           cropRect.minX >= 0,
+           cropRect.minY >= 0,
+           cropRect.maxX <= CGFloat(rawWidth) + 1,
+           cropRect.maxY <= CGFloat(rawHeight) + 1 {
+            let x = max(0, Int(cropRect.minX.rounded()))
+            let y = max(0, Int(cropRect.minY.rounded()))
+            let evenX = x - (x % 2)
+            let evenY = y - (y % 2)
+            let maxW = max(2, rawWidth - evenX)
+            let maxH = max(2, rawHeight - evenY)
+            let w = min(maxW, max(2, Int(cropRect.width.rounded())))
+            let h = min(maxH, max(2, Int(cropRect.height.rounded())))
+            let evenW = max(2, w - (w % 2))
+            let evenH = max(2, h - (h % 2))
+            if evenX > 0 || evenY > 0 || evenW < rawWidth - 1 || evenH < rawHeight - 1 {
+                sanitizedCrop = CGRect(x: evenX, y: evenY, width: evenW, height: evenH)
+            } else {
+                sanitizedCrop = nil
+            }
+        } else {
+            sanitizedCrop = nil
+        }
+
         // HEVC 4:2:0 requires even pixel dimensions.
-        let encodeWidth = max(2, rawWidth - (rawWidth % 2))
-        let encodeHeight = max(2, rawHeight - (rawHeight % 2))
+        let encodeWidth = sanitizedCrop.map { Int($0.width) } ?? max(2, rawWidth - (rawWidth % 2))
+        let encodeHeight = sanitizedCrop.map { Int($0.height) } ?? max(2, rawHeight - (rawHeight % 2))
 
         let nominalFPS = try await resolveFrameRate(for: videoTrack, clipDurationSeconds: clipDurationSeconds)
         let loopCount = max(1, explicitLoopCount ?? loopPreset.loopCount(for: clipDurationSeconds))
         let bitrate = recommendedBitrate(width: encodeWidth, height: encodeHeight)
 
-        let needsComposition = !preferredTransform.isIdentity ||
+        let needsComposition = sanitizedCrop != nil ||
+            !preferredTransform.isIdentity ||
             rawWidth != encodeWidth ||
             rawHeight != encodeHeight
 
@@ -171,6 +200,9 @@ struct TemporalHEVCEncoder: Sendable {
                     videoTrack: videoTrack,
                     useComposition: needsComposition,
                     renderSize: CGSize(width: encodeWidth, height: encodeHeight),
+                    preferredTransform: preferredTransform,
+                    orientedOrigin: transformedRect.origin,
+                    cropRect: sanitizedCrop,
                     fps: nominalFPS,
                     timeRange: clampedTimeRange
                 )
@@ -304,6 +336,9 @@ struct TemporalHEVCEncoder: Sendable {
         videoTrack: AVAssetTrack,
         useComposition: Bool,
         renderSize: CGSize,
+        preferredTransform: CGAffineTransform,
+        orientedOrigin: CGPoint,
+        cropRect: CGRect?,
         fps: Double,
         timeRange: CMTimeRange?
     ) async throws -> (AVAssetReader, AVAssetReaderOutput) {
@@ -322,10 +357,33 @@ struct TemporalHEVCEncoder: Sendable {
 
         let output: AVAssetReaderOutput
         if useComposition {
-            var config = try await AVVideoComposition.Configuration(for: asset)
-            config.renderSize = renderSize
-            config.frameDuration = CMTime(value: 1, timescale: Int32(max(1, fps.rounded())))
-            let composition = AVVideoComposition(configuration: config)
+            let composition: AVVideoComposition
+            if let cropRect {
+                let duration = try await asset.load(.duration)
+                let normalizedTransform = preferredTransform.concatenating(
+                    CGAffineTransform(translationX: -orientedOrigin.x, y: -orientedOrigin.y)
+                )
+                let cropTransform = normalizedTransform.concatenating(
+                    CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y)
+                )
+                let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
+                layerInstruction.setTransform(cropTransform, at: .zero)
+
+                let instruction = AVMutableVideoCompositionInstruction()
+                instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
+                instruction.layerInstructions = [layerInstruction]
+
+                let mutableComp = AVMutableVideoComposition()
+                mutableComp.renderSize = renderSize
+                mutableComp.frameDuration = CMTime(value: 1, timescale: Int32(max(1, fps.rounded())))
+                mutableComp.instructions = [instruction]
+                composition = mutableComp
+            } else {
+                var config = try await AVVideoComposition.Configuration(for: asset)
+                config.renderSize = renderSize
+                config.frameDuration = CMTime(value: 1, timescale: Int32(max(1, fps.rounded())))
+                composition = AVVideoComposition(configuration: config)
+            }
             let compOutput = AVAssetReaderVideoCompositionOutput(videoTracks: [videoTrack], videoSettings: outputSettings)
             compOutput.videoComposition = composition
             compOutput.alwaysCopiesSampleData = false

@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 
 struct ImportYouTubeSheet: View {
     let coordinator: WallpaperCoordinator
-    let onConfirm: (URL, YouTubeVideoMetadata, String, YouTubeQualityPreset, CMTimeRange?, LoopPaddingPreset, Bool) -> Void
+    let onConfirm: (URL, YouTubeVideoMetadata, String, YouTubeQualityPreset, CMTimeRange?, LoopPaddingPreset, Bool, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -20,6 +20,7 @@ struct ImportYouTubeSheet: View {
     @State private var qualityPreset: YouTubeQualityPreset = .p2160
     @State private var loopPreset: LoopPaddingPreset = .fiveMinutes
     @State private var keepSourceFile = true
+    @State private var autoCropBlackBars = true
 
     @State private var hasYtDlp = false
     @State private var isFetching = false
@@ -110,6 +111,9 @@ struct ImportYouTubeSheet: View {
                             .pickerStyle(.segmented)
                             .labelsHidden()
                         }
+
+                        Toggle("Auto-crop black bars", isOn: $autoCropBlackBars)
+                            .font(.callout)
 
                         Toggle("Keep downloaded source in ~/VideoPaper/sources/", isOn: $keepSourceFile)
                             .font(.callout)
@@ -400,7 +404,7 @@ struct ImportYouTubeSheet: View {
         guard let metadata, let validatedURL else { return }
         let selection = TrimSelection(startSeconds: startSeconds, endSeconds: endSeconds, reason: nil)
         let trimRange = selection.cmTimeRange(totalDuration: metadata.durationSeconds)
-        onConfirm(validatedURL, metadata, name, qualityPreset, trimRange, loopPreset, keepSourceFile)
+        onConfirm(validatedURL, metadata, name, qualityPreset, trimRange, loopPreset, keepSourceFile, autoCropBlackBars)
         dismiss()
     }
 }

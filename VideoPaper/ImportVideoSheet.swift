@@ -17,11 +17,12 @@ struct ImportVideoRequest: Identifiable {
 struct ImportVideoSheet: View {
     let request: ImportVideoRequest
     let coordinator: WallpaperCoordinator
-    let onConfirm: (String, LoopPaddingPreset, CMTimeRange?) -> Void
+    let onConfirm: (String, LoopPaddingPreset, CMTimeRange?, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var loopPreset: LoopPaddingPreset = .fiveMinutes
+    @State private var autoCropBlackBars = true
     @State private var report: VideoCompatibilityReport?
     @State private var inspectionError: String?
 
@@ -35,7 +36,7 @@ struct ImportVideoSheet: View {
     init(
         request: ImportVideoRequest,
         coordinator: WallpaperCoordinator,
-        onConfirm: @escaping (String, LoopPaddingPreset, CMTimeRange?) -> Void
+        onConfirm: @escaping (String, LoopPaddingPreset, CMTimeRange?, Bool) -> Void
     ) {
         self.request = request
         self.coordinator = coordinator
@@ -149,6 +150,9 @@ struct ImportVideoSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+
+                    Toggle("Auto-crop black bars", isOn: $autoCropBlackBars)
+                        .font(.callout)
                 }
                 .padding(20)
             }
@@ -198,7 +202,7 @@ struct ImportVideoSheet: View {
         guard let report else { return }
         let selection = TrimSelection(startSeconds: startSeconds, endSeconds: endSeconds, reason: nil)
         let trimRange = selection.cmTimeRange(totalDuration: report.durationSeconds)
-        onConfirm(name, loopPreset, trimRange)
+        onConfirm(name, loopPreset, trimRange, autoCropBlackBars)
         dismiss()
     }
 

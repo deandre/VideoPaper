@@ -18,6 +18,7 @@ struct WallpaperDetailView: View {
     @State private var isShowingThumbnailImporter = false
     @State private var isShowingVideoImporter = false
     @State private var isShowingSavedMessage = false
+    @State private var cropStatusMessage: String?
     @State private var isHoveringVideo = false
 
     init(
@@ -141,6 +142,25 @@ struct WallpaperDetailView: View {
 
                             Divider()
 
+                            Button {
+                                cropStatusMessage = nil
+                                coordinator.cropBlackBars(for: wallpaper.id) { cropped in
+                                    cropStatusMessage = cropped ? "Cropped black bars" : "No black bars detected"
+                                }
+                            } label: {
+                                Label("Crop Black Bars", systemImage: "crop")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .disabled(coordinator.activeImportJob != nil)
+
+                            if let cropStatusMessage {
+                                Text(cropStatusMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Divider()
+
                             Button(role: .destructive) {
                                 onDelete()
                             } label: {
@@ -160,6 +180,7 @@ struct WallpaperDetailView: View {
         }
         .onChange(of: wallpaper) { _, newValue in
             draft = newValue
+            cropStatusMessage = nil
         }
         .onChange(of: isShowingSavedMessage) { _, isShowing in
             guard isShowing else { return }

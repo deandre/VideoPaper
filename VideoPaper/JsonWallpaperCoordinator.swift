@@ -275,6 +275,7 @@ final class WallpaperCoordinator {
         name: String,
         loopPreset: LoopPaddingPreset,
         timeRange: CMTimeRange? = nil,
+        autoCropBlackBars: Bool = true,
         replacingWallpaperID: UUID? = nil,
         onComplete: ((UUID) -> Void)? = nil
     ) {
@@ -297,6 +298,7 @@ final class WallpaperCoordinator {
                 displayName: displayName,
                 loopPreset: loopPreset,
                 timeRange: timeRange,
+                autoCropBlackBars: autoCropBlackBars,
                 replacingWallpaperID: replacingWallpaperID,
                 onComplete: onComplete
             )
@@ -311,6 +313,7 @@ final class WallpaperCoordinator {
         timeRange: CMTimeRange?,
         loopPreset: LoopPaddingPreset,
         keepSourceFile: Bool,
+        autoCropBlackBars: Bool = true,
         onComplete: ((UUID) -> Void)? = nil
     ) {
         guard activeImportJob == nil else { return }
@@ -335,8 +338,69 @@ final class WallpaperCoordinator {
                 timeRange: timeRange,
                 loopPreset: loopPreset,
                 keepSourceFile: keepSourceFile,
+                autoCropBlackBars: autoCropBlackBars,
                 onComplete: onComplete
             )
+        }
+    }
+
+    /// Detects and crops baked-in black pillarbox/letterbox bars from an already-imported wallpaper.
+    /// Calls `onResult(true)` if cropped, or `onResult(false)` if no black bars were detected.
+    func cropBlackBars(for wallpaperID: UUID, onResult: ((Bool) -> Void)? = nil) {
+        guard activeImportJob == nil,
+              let wallpaper = wallpapers.first(where: { $0.id == wallpaperID }) else { return }
+
+        let videoURL = libraryStore.videoURL(for: wallpaper)
+        guard FileManager.default.fileExists(atPath: videoURL.path) else {
+            errorAlertItem = WallpaperLibraryError.mediaFileNotFound(videoURL)
+            return
+        }
+
+        activeImportJob = ActiveImportJob(
+            title: wallpaper.name,
+            replacingWallpaperID: wallpaper.id,
+            progress: 0.05,
+            stage: "Detecting black bars…"
+        )
+
+        importTask = Task { [weak self] in
+            guard let self else { return }
+            var stagingDir: URL?
+            defer {
+                if let stagingDir {
+                    Task { await self.libraryStore.removeItemIfExists(at: stagingDir) }
+                }
+                self.activeImportJob = nil
+                self.importTask = nil
+            }
+
+            do {
+                guard let cropRect = await BlackBarDetector.detect(url: videoURL) else {
+                    onResult?(false)
+                    return
+                }
+                try Task.checkCancellation()
+
+                let staging = try await libraryStore.makeStagingDirectory(for: wallpaper.id)
+                stagingDir = staging
+                try await encodeAndCommit(
+                    sourceURL: videoURL,
+                    targetID: wallpaper.id,
+                    stagingDir: staging,
+                    displayName: wallpaper.name,
+                    loopPreset: .off,
+                    timeRange: nil,
+                    autoCropBlackBars: false,
+                    explicitCropRect: cropRect,
+                    replacingWallpaperID: wallpaper.id,
+                    progressRange: 0.08...0.95,
+                    onComplete: { _ in onResult?(true) }
+                )
+            } catch is CancellationError {
+                // Canceled cleanly
+            } catch {
+                self.errorAlertItem = error
+            }
         }
     }
 
@@ -350,6 +414,7 @@ final class WallpaperCoordinator {
         displayName: String,
         loopPreset: LoopPaddingPreset,
         timeRange: CMTimeRange?,
+        autoCropBlackBars: Bool,
         replacingWallpaperID: UUID?,
         onComplete: ((UUID) -> Void)?
     ) async {
@@ -374,6 +439,7 @@ final class WallpaperCoordinator {
                 displayName: displayName,
                 loopPreset: loopPreset,
                 timeRange: timeRange,
+                autoCropBlackBars: autoCropBlackBars,
                 replacingWallpaperID: replacingWallpaperID,
                 progressRange: 0.0...0.95,
                 onComplete: onComplete
@@ -393,6 +459,7 @@ final class WallpaperCoordinator {
         timeRange: CMTimeRange?,
         loopPreset: LoopPaddingPreset,
         keepSourceFile: Bool,
+        autoCropBlackBars: Bool,
         onComplete: ((UUID) -> Void)?
     ) async {
         let targetID = UUID()
@@ -455,6 +522,7 @@ final class WallpaperCoordinator {
                 displayName: displayName,
                 loopPreset: loopPreset,
                 timeRange: remainingTrimRange,
+                autoCropBlackBars: autoCropBlackBars,
                 replacingWallpaperID: nil,
                 progressRange: 0.45...0.95,
                 onComplete: onComplete
@@ -473,6 +541,8 @@ final class WallpaperCoordinator {
         displayName: String,
         loopPreset: LoopPaddingPreset,
         timeRange: CMTimeRange?,
+        autoCropBlackBars: Bool = false,
+        explicitCropRect: CGRect? = nil,
         replacingWallpaperID: UUID?,
         progressRange: ClosedRange<Double>,
         onComplete: ((UUID) -> Void)?
@@ -480,15 +550,27 @@ final class WallpaperCoordinator {
         let report = try await QuickTimeAtomInspector.inspect(url: sourceURL)
         try Task.checkCancellation()
 
+        let resolvedCropRect: CGRect?
+        if let explicitCropRect {
+            resolvedCropRect = explicitCropRect
+        } else if autoCropBlackBars {
+            activeImportJob?.stage = "Checking for black bars…"
+            resolvedCropRect = await BlackBarDetector.detect(url: sourceURL, timeRange: timeRange)
+        } else {
+            resolvedCropRect = nil
+        }
+        try Task.checkCancellation()
+
         let stagedVideoURL = stagingDir.appending(path: "\(targetID.uuidString.uppercased()).mov")
         let effectiveDuration = timeRange.map { CMTimeGetSeconds($0.duration) } ?? report.durationSeconds
 
         let finalDuration: Double
-        if report.needsEncoding(for: loopPreset, hasTrimRange: timeRange != nil) {
+        if report.needsEncoding(for: loopPreset, hasTrimRange: timeRange != nil, hasCropRect: resolvedCropRect != nil) {
             let loops = loopPreset.loopCount(for: effectiveDuration)
+            let cropSuffix = resolvedCropRect != nil ? " (cropping black bars)" : ""
             activeImportJob?.stage = loops > 1
-                ? "Encoding 10-bit temporal HEVC (\(loops)× loop)…"
-                : "Encoding 10-bit temporal HEVC…"
+                ? "Encoding 10-bit temporal HEVC (\(loops)× loop)\(cropSuffix)…"
+                : "Encoding 10-bit temporal HEVC\(cropSuffix)…"
 
             let span = progressRange.upperBound - progressRange.lowerBound
             let result = try await TemporalHEVCEncoder.encode(
@@ -496,6 +578,7 @@ final class WallpaperCoordinator {
                 outputURL: stagedVideoURL,
                 loopPreset: loopPreset,
                 timeRange: timeRange,
+                cropRect: resolvedCropRect,
                 onProgress: { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.activeImportJob?.progress = progressRange.lowerBound + (progress * span)
