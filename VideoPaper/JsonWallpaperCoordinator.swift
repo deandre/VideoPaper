@@ -26,18 +26,57 @@ final class WallpaperCoordinator {
     private(set) var thumbnailCache: [UUID: NSImage] = [:]
     var errorAlertItem: Error?
 
+    // Continuous Desktop Playback state
+    private(set) var desktopPlaybackSettings: DesktopPlaybackSettings
+    private(set) var desktopPauseReasons: DesktopPauseReason = []
+    private(set) var isDesktopActivelyPlaying = false
+    private(set) var isUserPaused = false
+    private(set) var launchAtLoginEnabled: Bool
+
     private let libraryStore: WallpaperLibraryStore
     private let manifestStore: AerialManifestStore
+    private let desktopPlayback: any DesktopPlaybackControlling
+    private let settingsStore: DesktopPlaybackSettingsStore
+    private let policyMonitor: DesktopPlaybackPolicyMonitor?
+    private let launchAgentManager: LaunchAgentManager
+    private let restartServices: @Sendable () async throws -> Void
+
+    private var systemConditions = SystemPlaybackConditions()
     private var importTask: Task<Void, Never>?
     private var activeSyncTask: Task<Void, Never>?
+    private var hasStartedLoad = false
 
     var sortedWallpapers: [CustomWallpaper] {
         wallpapers.sorted { $0.preferredOrder < $1.preferredOrder }
     }
 
+    var activeDesktopWallpaper: CustomWallpaper? {
+        guard desktopPlaybackSettings.isEnabled,
+              let activeID = desktopPlaybackSettings.activeWallpaperID else {
+            return nil
+        }
+        return wallpapers.first(where: { $0.id == activeID })
+    }
+
+    var desktopStatusSummary: String {
+        guard let active = activeDesktopWallpaper else {
+            return "Desktop Playback Off"
+        }
+        if let pauseLabel = desktopPauseReasons.summaryLabel {
+            return "\(pauseLabel) · \(active.name)"
+        }
+        return "Playing · \(active.name)"
+    }
+
     init(
         libraryStore: WallpaperLibraryStore? = nil,
-        manifestStore: AerialManifestStore? = nil
+        manifestStore: AerialManifestStore? = nil,
+        desktopPlayback: (any DesktopPlaybackControlling)? = nil,
+        settingsStore: DesktopPlaybackSettingsStore = DesktopPlaybackSettingsStore(),
+        policyMonitor: DesktopPlaybackPolicyMonitor? = nil,
+        enablePolicyMonitor: Bool = true,
+        launchAgentManager: LaunchAgentManager = LaunchAgentManager(),
+        restartServices: (@Sendable () async throws -> Void)? = nil
     ) {
         let resolvedLibrary: WallpaperLibraryStore
         if let libraryStore {
@@ -46,23 +85,43 @@ final class WallpaperCoordinator {
             do {
                 resolvedLibrary = try WallpaperLibraryStore()
             } catch {
-                // Fallback to temp directory if App Support is unexpectedly unavailable
                 let fallback = FileManager.default.temporaryDirectory.appending(path: "VideoPaperFallback", directoryHint: .isDirectory)
                 resolvedLibrary = try! WallpaperLibraryStore(baseDirectoryURL: fallback)
             }
         }
         self.libraryStore = resolvedLibrary
         self.manifestStore = manifestStore ?? AerialManifestStore(backupManifestURL: resolvedLibrary.backupManifestURL())
+        self.desktopPlayback = desktopPlayback ?? DesktopPlaybackController()
+        self.settingsStore = settingsStore
+        self.policyMonitor = policyMonitor ?? (enablePolicyMonitor ? DesktopPlaybackPolicyMonitor() : nil)
+        self.launchAgentManager = launchAgentManager
+        self.restartServices = restartServices ?? {
+            try await WallpaperServiceRestarter.restartWallpaperServices()
+        }
+
+        self.desktopPlaybackSettings = settingsStore.load()
+        self.launchAtLoginEnabled = launchAgentManager.isEnabled
     }
 
     func videoURL(for wallpaper: CustomWallpaper) -> URL {
         libraryStore.videoURL(for: wallpaper)
     }
 
+    func loadIfNeeded() async {
+        guard !hasStartedLoad else { return }
+        hasStartedLoad = true
+        await load()
+    }
+
     func load() async {
         do {
             let manifest = try await libraryStore.loadManifest()
             self.wallpapers = manifest.wallpapers.sorted { $0.preferredOrder < $1.preferredOrder }
+            self.isLoaded = true
+
+            // Restore or reconcile continuous desktop playback right after manifest loads
+            reconcileAndRestoreDesktopPlayback()
+
             await libraryStore.sweepOrphans(keeping: self.wallpapers)
             await loadAllThumbnails()
 
@@ -71,12 +130,119 @@ final class WallpaperCoordinator {
             } else if !self.wallpapers.isEmpty {
                 self.isDriftDetected = true
             }
-            self.isLoaded = true
         } catch {
             self.isLoaded = true
             self.errorAlertItem = error
         }
     }
+
+    // MARK: - Continuous Desktop Playback Controls
+
+    func startDesktopPlayback(for wallpaperID: UUID) {
+        guard let wallpaper = wallpapers.first(where: { $0.id == wallpaperID }) else { return }
+        let url = libraryStore.videoURL(for: wallpaper)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            errorAlertItem = WallpaperLibraryError.mediaFileNotFound(url)
+            return
+        }
+
+        isUserPaused = false
+        desktopPlaybackSettings.isEnabled = true
+        desktopPlaybackSettings.activeWallpaperID = wallpaper.id
+        settingsStore.save(desktopPlaybackSettings)
+
+        startPolicyMonitorIfNeeded()
+        desktopPlayback.start(videoURL: url, revision: wallpaper.mediaRevision)
+        applyDesktopPlaybackPolicy()
+    }
+
+    func stopDesktopPlayback() {
+        isUserPaused = false
+        desktopPlaybackSettings.isEnabled = false
+        settingsStore.save(desktopPlaybackSettings)
+
+        policyMonitor?.stop()
+        desktopPlayback.stop()
+        desktopPauseReasons = []
+        isDesktopActivelyPlaying = false
+    }
+
+    func toggleUserPaused() {
+        guard desktopPlaybackSettings.isEnabled, activeDesktopWallpaper != nil else { return }
+        isUserPaused.toggle()
+        applyDesktopPlaybackPolicy()
+    }
+
+    func setPauseInLowPowerMode(_ enabled: Bool) {
+        desktopPlaybackSettings.pauseInLowPowerMode = enabled
+        settingsStore.save(desktopPlaybackSettings)
+        applyDesktopPlaybackPolicy()
+    }
+
+    func setPauseOnBattery(_ enabled: Bool) {
+        desktopPlaybackSettings.pauseOnBattery = enabled
+        settingsStore.save(desktopPlaybackSettings)
+        applyDesktopPlaybackPolicy()
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try launchAgentManager.setEnabled(enabled)
+            launchAtLoginEnabled = launchAgentManager.isEnabled
+        } catch {
+            launchAtLoginEnabled = launchAgentManager.isEnabled
+            errorAlertItem = error
+        }
+    }
+
+    func shutdownDesktopPlayback() {
+        policyMonitor?.stop()
+        desktopPlayback.stop()
+        desktopPauseReasons = []
+        isDesktopActivelyPlaying = false
+    }
+
+    private func reconcileAndRestoreDesktopPlayback() {
+        guard desktopPlaybackSettings.isEnabled else { return }
+        guard let activeID = desktopPlaybackSettings.activeWallpaperID,
+              let wallpaper = wallpapers.first(where: { $0.id == activeID }),
+              FileManager.default.fileExists(atPath: libraryStore.videoURL(for: wallpaper).path) else {
+            // Reconcile stale/missing active wallpaper cleanly
+            desktopPlaybackSettings.isEnabled = false
+            desktopPlaybackSettings.activeWallpaperID = nil
+            settingsStore.save(desktopPlaybackSettings)
+            desktopPlayback.stop()
+            return
+        }
+
+        startPolicyMonitorIfNeeded()
+        desktopPlayback.start(videoURL: libraryStore.videoURL(for: wallpaper), revision: wallpaper.mediaRevision)
+        applyDesktopPlaybackPolicy()
+    }
+
+    private func startPolicyMonitorIfNeeded() {
+        policyMonitor?.start { [weak self] conditions in
+            self?.systemConditions = conditions
+            self?.applyDesktopPlaybackPolicy()
+        }
+        if let monitor = policyMonitor {
+            systemConditions = monitor.conditions
+        }
+    }
+
+    private func applyDesktopPlaybackPolicy() {
+        let evaluation = DesktopPlaybackPolicy.evaluate(
+            settings: desktopPlaybackSettings,
+            conditions: systemConditions,
+            isUserPaused: isUserPaused,
+            hasActiveWallpaper: activeDesktopWallpaper != nil
+        )
+        desktopPauseReasons = evaluation.pauseReasons
+        isDesktopActivelyPlaying = evaluation.shouldPlay
+        desktopPlayback.setPlaying(evaluation.shouldPlay)
+    }
+
+    // MARK: - Import, Metadata & Sync
 
     func inspectVideo(at url: URL) async throws -> VideoCompatibilityReport {
         try await QuickTimeAtomInspector.inspect(url: url)
@@ -192,6 +358,12 @@ final class WallpaperCoordinator {
                 try await libraryStore.commitMedia(for: existing, stagedVideoURL: stagedVideoURL, thumbnailPNGData: thumbData)
                 wallpapers[idx] = existing
                 updatedWallpaper = existing
+
+                // Reload desktop playback specifically on video replacement (not thumbnail-only edits)
+                if desktopPlaybackSettings.isEnabled && desktopPlaybackSettings.activeWallpaperID == existing.id {
+                    desktopPlayback.start(videoURL: libraryStore.videoURL(for: existing), revision: existing.mediaRevision)
+                    applyDesktopPlaybackPolicy()
+                }
             } else {
                 let nextOrder = (wallpapers.map(\.preferredOrder).max() ?? -1) + 1
                 let created = CustomWallpaper(
@@ -268,10 +440,17 @@ final class WallpaperCoordinator {
 
     func deleteWallpaper(id: UUID) async {
         guard let idx = wallpapers.firstIndex(where: { $0.id == id }) else { return }
+
+        // Stop desktop playback BEFORE unlinking the video file so AVPlayer releases its FD cleanly
+        if desktopPlaybackSettings.activeWallpaperID == id {
+            stopDesktopPlayback()
+            desktopPlaybackSettings.activeWallpaperID = nil
+            settingsStore.save(desktopPlaybackSettings)
+        }
+
         let removed = wallpapers.remove(at: idx)
         thumbnailCache.removeValue(forKey: id)
 
-        // Normalize preferredOrder for remaining wallpapers
         var ordered = sortedWallpapers
         for index in ordered.indices {
             ordered[index].preferredOrder = index
@@ -304,7 +483,6 @@ final class WallpaperCoordinator {
         deletedIDs: [UUID] = [],
         forceMediaIDs: Set<UUID> = []
     ) async throws {
-        // Wait for any in-flight sync so writes are strictly serialized
         if let activeSyncTask {
             await activeSyncTask.value
         }
@@ -329,7 +507,7 @@ final class WallpaperCoordinator {
             deletedIDs: deletedIDs,
             forceMediaIDs: forceMediaIDs
         )
-        try await WallpaperServiceRestarter.restartWallpaperServices()
+        try await restartServices()
         self.isDriftDetected = false
     }
 

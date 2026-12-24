@@ -36,6 +36,8 @@ struct WallpaperDetailView: View {
             VStack(spacing: 12) {
                 videoPreviewSection
 
+                desktopPlaybackControls
+
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
                         TextField("Name", text: $draft.name)
@@ -167,6 +169,51 @@ struct WallpaperDetailView: View {
             }
         }
         .animation(.default, value: isShowingSavedMessage)
+    }
+
+    private var isPlayingOnDesktop: Bool {
+        coordinator.activeDesktopWallpaper?.id == wallpaper.id
+    }
+
+    private var desktopPlaybackControls: some View {
+        GroupBox {
+            VStack(spacing: 8) {
+                if isPlayingOnDesktop {
+                    HStack(spacing: 8) {
+                        Button {
+                            coordinator.toggleUserPaused()
+                        } label: {
+                            Label(
+                                coordinator.isUserPaused ? "Resume" : "Pause",
+                                systemImage: coordinator.isUserPaused ? "play.fill" : "pause.fill"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+
+                        Button(role: .destructive) {
+                            coordinator.stopDesktopPlayback()
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+
+                    Text(coordinator.desktopStatusSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Button {
+                        coordinator.startDesktopPlayback(for: wallpaper.id)
+                    } label: {
+                        Label("Play on Desktop", systemImage: "play.rectangle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(coordinator.activeImportJob != nil)
+                }
+            }
+        }
     }
 
     private var statusSummary: String {

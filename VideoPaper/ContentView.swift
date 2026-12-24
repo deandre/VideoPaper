@@ -7,7 +7,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @State private var coordinator = WallpaperCoordinator()
+    @Bindable var coordinator: WallpaperCoordinator
     @State private var isPresentingInspector = true
     @State private var inspectedWallpaperID: UUID?
     @State private var isShowingVideoPicker = false
@@ -119,7 +119,7 @@ struct ContentView: View {
         }
         .alert(for: $coordinator.errorAlertItem)
         .task {
-            await coordinator.load()
+            await coordinator.loadIfNeeded()
         }
         .environment(coordinator)
     }
@@ -214,6 +214,23 @@ struct ContentView: View {
                             }
                             .frame(width: 150, height: 150)
                             .clipShape(RoundedRectangle(cornerRadius: 20))
+                            .overlay(alignment: .topLeading) {
+                                if coordinator.activeDesktopWallpaper?.id == wallpaper.id {
+                                    Label(
+                                        coordinator.isDesktopActivelyPlaying ? "Live" : "Paused",
+                                        systemImage: coordinator.isDesktopActivelyPlaying ? "play.fill" : "pause.fill"
+                                    )
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .foregroundStyle(.white)
+                                    .background(
+                                        coordinator.isDesktopActivelyPlaying ? Color.accentColor : Color.secondary,
+                                        in: Capsule()
+                                    )
+                                    .padding(8)
+                                }
+                            }
                             .overlay(
                                 RoundedRectangle(cornerRadius: 20)
                                     .stroke(inspectedWallpaperID == wallpaper.id ? Color.accentColor : .clear, lineWidth: 3)
@@ -272,5 +289,5 @@ struct ContentView: View {
 }
 
 #Preview {
-    ContentView()
+    ContentView(coordinator: WallpaperCoordinator())
 }
