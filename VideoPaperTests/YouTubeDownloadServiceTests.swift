@@ -150,11 +150,15 @@ struct YouTubeDownloadServiceTests {
         """
         try localState.data(using: .utf8)!.write(to: tempRoot.appending(path: "Local State"))
 
-        let browsers = YouTubeCookieSource.discoverInstalledBrowsers(heliumRootURL: tempRoot)
+        let browsers = YouTubeCookieSource.discoverInstalledBrowsers(
+            homeDirectoryURL: tempRoot,
+            heliumRootURL: tempRoot,
+            checkApplicationsFolder: false
+        )
         let heliumPersonal = try #require(browsers.first { $0.label == "Helium (Personal)" })
         #expect(heliumPersonal.id == "helium:\(p3.path)")
-        // Profile 4 has no Cookies file so it should be skipped
-        #expect(!browsers.contains { $0.label == "Helium (Work)" })
+        // Profile 4 has no Cookies file and no other browsers exist in tempRoot
+        #expect(browsers.count == 1)
     }
 
     @Test func subprocessStreamingAndCancellationOffline() async throws {

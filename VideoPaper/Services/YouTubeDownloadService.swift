@@ -77,30 +77,71 @@ enum YouTubeCookieSource: Sendable, Codable, Equatable, Hashable {
     case browser(String)
     case cookiesFile(String)
 
-    static let supportedBrowsers: [(id: String, label: String)] = [
-        ("safari", "Safari"),
-        ("chrome", "Google Chrome"),
-        ("brave", "Brave"),
-        ("firefox", "Firefox"),
-        ("edge", "Microsoft Edge"),
-        ("vivaldi", "Vivaldi")
+    struct BrowserDescriptor: Sendable {
+        let id: String
+        let label: String
+        let appSupportRelativePath: String?
+        let appBundlePaths: [String]
+    }
+
+    static let supportedBrowserDescriptors: [BrowserDescriptor] = [
+        BrowserDescriptor(
+            id: "safari",
+            label: "Safari",
+            appSupportRelativePath: nil,
+            appBundlePaths: ["/Applications/Safari.app", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"]
+        ),
+        BrowserDescriptor(
+            id: "chrome",
+            label: "Google Chrome",
+            appSupportRelativePath: "Library/Application Support/Google/Chrome",
+            appBundlePaths: ["/Applications/Google Chrome.app"]
+        ),
+        BrowserDescriptor(
+            id: "brave",
+            label: "Brave",
+            appSupportRelativePath: "Library/Application Support/BraveSoftware/Brave-Browser",
+            appBundlePaths: ["/Applications/Brave Browser.app"]
+        ),
+        BrowserDescriptor(
+            id: "firefox",
+            label: "Firefox",
+            appSupportRelativePath: "Library/Application Support/Firefox/Profiles",
+            appBundlePaths: ["/Applications/Firefox.app"]
+        ),
+        BrowserDescriptor(
+            id: "edge",
+            label: "Microsoft Edge",
+            appSupportRelativePath: "Library/Application Support/Microsoft Edge",
+            appBundlePaths: ["/Applications/Microsoft Edge.app"]
+        ),
+        BrowserDescriptor(
+            id: "vivaldi",
+            label: "Vivaldi",
+            appSupportRelativePath: "Library/Application Support/Vivaldi",
+            appBundlePaths: ["/Applications/Vivaldi.app"]
+        )
     ]
 
     static func discoverInstalledBrowsers(
-        heliumRootURL: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Library/Application Support/net.imput.helium", directoryHint: .isDirectory)
+        homeDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser,
+        heliumRootURL: URL? = nil,
+        checkApplicationsFolder: Bool = true
     ) -> [(id: String, label: String)] {
+        let fm = FileManager.default
         var result: [(id: String, label: String)] = []
 
-        // Auto-discover Helium Chromium profiles (e.g. "Helium (Personal)", "Helium (Work)")
-        let localStateURL = heliumRootURL.appending(path: "Local State")
+        // 1. Auto-discover Helium Chromium profiles (e.g. "Helium (Personal)", "Helium (Work)")
+        let resolvedHeliumRoot = heliumRootURL ?? homeDirectoryURL
+            .appending(path: "Library/Application Support/net.imput.helium", directoryHint: .isDirectory)
+        let localStateURL = resolvedHeliumRoot.appending(path: "Local State")
         if let data = try? Data(contentsOf: localStateURL),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let profile = root["profile"] as? [String: Any],
            let infoCache = profile["info_cache"] as? [String: [String: Any]] {
             let discovered = infoCache.compactMap { folder, meta -> (id: String, label: String)? in
-                let profileDir = heliumRootURL.appending(path: folder)
-                guard FileManager.default.fileExists(atPath: profileDir.appending(path: "Cookies").path) else {
+                let profileDir = resolvedHeliumRoot.appending(path: folder)
+                guard fm.fileExists(atPath: profileDir.appending(path: "Cookies").path) else {
                     return nil
                 }
                 let displayName = (meta["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -111,7 +152,19 @@ enum YouTubeCookieSource: Sendable, Codable, Equatable, Hashable {
             result.append(contentsOf: discovered)
         }
 
-        result.append(contentsOf: supportedBrowsers)
+        // 2. Include only standard yt-dlp browsers that are actually installed on this Mac
+        for browser in supportedBrowserDescriptors {
+            let hasProfileDir = browser.appSupportRelativePath.map {
+                fm.fileExists(atPath: homeDirectoryURL.appending(path: $0).path)
+            } ?? false
+            let hasAppBundle = checkApplicationsFolder && browser.appBundlePaths.contains {
+                fm.fileExists(atPath: $0)
+            }
+            if hasProfileDir || hasAppBundle {
+                result.append((id: browser.id, label: browser.label))
+            }
+        }
+
         return result
     }
 
