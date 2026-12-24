@@ -110,6 +110,7 @@ final class DesktopPlaybackController: DesktopPlaybackControlling {
     private var screenObserver: NSObjectProtocol?
     private var looperStatusObservation: NSKeyValueObservation?
     private var failedToPlayObserver: NSObjectProtocol?
+    private var playbackActivity: NSObjectProtocol?
 
     func start(videoURL: URL, revision: Int) {
         let needsRebuild = currentVideoURL != videoURL || currentRevision != revision || queuePlayer == nil
@@ -130,9 +131,13 @@ final class DesktopPlaybackController: DesktopPlaybackControlling {
 
     func setPlaying(_ shouldPlay: Bool) {
         shouldBePlaying = shouldPlay
-        guard let queuePlayer else { return }
+        guard let queuePlayer else {
+            endPlaybackActivity()
+            return
+        }
 
         if shouldPlay {
+            beginPlaybackActivity()
             // If looper failed (e.g. after hardware decode reset on wake), rebuild cleanly
             if playerLooper?.status == .failed, let url = currentVideoURL {
                 rebuildPlayer(for: url)
@@ -140,6 +145,7 @@ final class DesktopPlaybackController: DesktopPlaybackControlling {
             self.queuePlayer?.play()
         } else {
             queuePlayer.pause()
+            endPlaybackActivity()
         }
     }
 
@@ -148,6 +154,7 @@ final class DesktopPlaybackController: DesktopPlaybackControlling {
         currentVideoURL = nil
         currentRevision = nil
 
+        endPlaybackActivity()
         removeScreenObserver()
         tearDownPlayer()
 
@@ -265,6 +272,21 @@ final class DesktopPlaybackController: DesktopPlaybackControlling {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
+        }
+    }
+
+    private func beginPlaybackActivity() {
+        guard playbackActivity == nil else { return }
+        playbackActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .automaticTerminationDisabled, .suddenTerminationDisabled],
+            reason: "Continuous desktop video wallpaper playback"
+        )
+    }
+
+    private func endPlaybackActivity() {
+        if let playbackActivity {
+            ProcessInfo.processInfo.endActivity(playbackActivity)
+            self.playbackActivity = nil
         }
     }
 

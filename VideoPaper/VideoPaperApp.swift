@@ -9,8 +9,10 @@ import AppKit
 @MainActor
 final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
     static weak var sharedCoordinator: WallpaperCoordinator?
+    static var openMainWindowAction: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        ProcessInfo.processInfo.disableAutomaticTermination("VideoPaper stays resident in the menu bar")
         guard let coordinator = Self.sharedCoordinator else { return }
         Task { @MainActor in
             await coordinator.loadIfNeeded()
@@ -19,6 +21,14 @@ final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let hasMainWindow = sender.windows.contains { $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) }
+        if !hasMainWindow {
+            Self.openMainWindowAction?()
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -48,15 +58,23 @@ struct VideoPaperApp: App {
     }
 
     var body: some Scene {
-        Window("VideoPaper", id: "main") {
+        WindowGroup("VideoPaper", id: "main") {
             if isRunningTests {
                 Color.clear
                     .frame(width: 1, height: 1)
             } else if let coordinator {
                 ContentView(coordinator: coordinator)
+                    .onAppear {
+                        VideoPaperAppDelegate.openMainWindowAction = { [openWindow] in
+                            Self.bringMainWindowToFront(openWindow: openWindow)
+                        }
+                    }
             }
         }
         .defaultSize(width: 860, height: 560)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
 
         MenuBarExtra(
             "VideoPaper",
@@ -156,7 +174,19 @@ struct VideoPaperApp: App {
     }
 
     private func openMainWindow() {
-        openWindow(id: "main")
+        Self.bringMainWindowToFront(openWindow: openWindow)
+    }
+
+    @MainActor
+    private static func bringMainWindowToFront(openWindow: OpenWindowAction) {
+        if let existing = NSApp.windows.first(where: { $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) }) {
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
+            existing.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 }
