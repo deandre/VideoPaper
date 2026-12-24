@@ -2,364 +2,276 @@
 //  WallpaperDetailView.swift
 //  VideoPaper
 //
-//  Created by Testy McTestface on 9/6/25.
-//
 
 import SwiftUI
 import AVKit
+import UniformTypeIdentifiers
 
-struct WallpaperDetailView<A: Asset>: View {
-    @Binding var boundItem: A
-    let onDelete: (() -> Void)?
-    @State private var isShowingThumbnailFileImporter = false
-    @State private var errorAlertItem: Error?
-    
-    @Environment(JsonWallpaperCoordinator.self) var jsonWallpaperCoordinator
-    @State private var isShowingSavedInlineMessage = false
-    @State private var editableItem: A
-    @State private var forceImageUpdate = false
-    
-    init(boundItem: Binding<A>, onDelete: (() -> Void)?) {
-        self._boundItem = boundItem
+struct WallpaperDetailView: View {
+    let wallpaper: CustomWallpaper
+    let onRequestReplaceVideo: (URL) -> Void
+    let onDelete: () -> Void
+
+    @Environment(WallpaperCoordinator.self) private var coordinator
+
+    @State private var draft: CustomWallpaper
+    @State private var isShowingThumbnailImporter = false
+    @State private var isShowingVideoImporter = false
+    @State private var isShowingSavedMessage = false
+    @State private var isHoveringVideo = false
+
+    init(
+        wallpaper: CustomWallpaper,
+        onRequestReplaceVideo: @escaping (URL) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.wallpaper = wallpaper
+        self.onRequestReplaceVideo = onRequestReplaceVideo
         self.onDelete = onDelete
-        self.editableItem = boundItem.wrappedValue
+        self._draft = State(initialValue: wallpaper)
     }
-    
+
     var body: some View {
         ScrollView {
-            VStack {
-                WallpaperVideoPlayer(boundItem: $editableItem)
+            VStack(spacing: 12) {
+                videoPreviewSection
+
                 GroupBox {
-                    VStack(alignment: .leading) {
-                        TextField("Name", text: $editableItem.localizedNameKey)
-                            .padding(.leading, 1)
-                            .onChange(of: editableItem.localizedNameKey) { _, newValue in
-                                editableItem.accessibilityLabel = newValue
-                            }
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Name", text: $draft.name)
                             .textFieldStyle(.plain)
+
                         Divider()
-                        Toggle("Pinned", isOn: $editableItem.showInTopLevel)
-                        Toggle("Include in Shuffle", isOn: $editableItem.includeInShuffle)
-                        
+
+                        Toggle("Pinned (Top Level)", isOn: $draft.showInTopLevel)
+                        Toggle("Include in Shuffle", isOn: $draft.includeInShuffle)
+
                         Divider()
-                        
+
                         HStack {
-                            if let image = editableItem.thumbnailImage {
+                            if let image = coordinator.thumbnailCache[wallpaper.id] {
                                 Image(nsImage: image)
                                     .resizable()
-                                    .aspectRatio(1, contentMode: .fill)
-                                    .frame(width: 50, height: 50)
+                                    .aspectRatio(contentMode: .fill)
+                                    .frame(width: 48, height: 48)
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
                             } else {
-                                ZStack {
-                                    LinearGradient(
-                                        colors: [.gray.opacity(0.3), .gray.opacity(0.6)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                    Image(systemName: "photo.on.rectangle.angled")
-                                        .font(.system(size: 18, weight: .semibold))
-                                        .foregroundStyle(.primary.opacity(0.8))
-                                }
-                                .frame(width: 50, height: 50)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(.quaternary)
+                                    .frame(width: 48, height: 48)
+                                    .overlay {
+                                        Image(systemName: "photo")
+                                            .foregroundStyle(.secondary)
+                                    }
                             }
 
                             Spacer()
 
-                            Button("\(editableItem.thumbnailImage == nil ? "Set" : "Change") Image") {
-                                isShowingThumbnailFileImporter.toggle()
+                            Button("Change Thumbnail") {
+                                isShowingThumbnailImporter = true
                             }
-                            .fileImporter(isPresented: $isShowingThumbnailFileImporter, allowedContentTypes: [.image, .png, .jpeg]) { result in
+                            .fileImporter(
+                                isPresented: $isShowingThumbnailImporter,
+                                allowedContentTypes: [.image, .png, .jpeg, .heic]
+                            ) { result in
                                 switch result {
-                                case .success(let success):
-                                    applyThumbnailURL(success)
-                                case .failure(let failure):
-                                    print(failure)
-                                    errorAlertItem = failure
+                                case .success(let url):
+                                    Task { await coordinator.updateThumbnail(for: wallpaper.id, from: url) }
+                                case .failure(let error):
+                                    coordinator.errorAlertItem = error
                                 }
                             }
-
-                            Spacer()
                         }
                         .onAssetDrop(
                             acceptedTypes: [.image],
-                            allowedExtensions: ["png", "jpg", "jpeg"],
+                            allowedExtensions: ["png", "jpg", "jpeg", "heic"],
                             perform: { url in
-                                self.applyThumbnailURL(url)
+                                Task { await coordinator.updateThumbnail(for: wallpaper.id, from: url) }
                             },
                             onError: { error in
-                                errorAlertItem = error
+                                coordinator.errorAlertItem = error
                             }
                         )
+
+                        Divider()
+
+                        HStack(spacing: 6) {
+                            Image(systemName: wallpaper.isTemporalHEVC ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(wallpaper.isTemporalHEVC ? .green : .orange)
+                            Text(statusSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                
+
                 GroupBox {
-                    if isShowingSavedInlineMessage {
+                    if isShowingSavedMessage {
                         Label("Saved", systemImage: "checkmark")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
                             .foregroundStyle(.white)
-                            .background(Color.accentColor, in: ConcentricRectangle())
+                            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
                     } else {
-                        VStack {
+                        VStack(spacing: 8) {
                             HStack {
                                 Button(role: .destructive) {
-                                    editableItem = boundItem
+                                    draft = wallpaper
                                 } label: {
                                     Label("Discard", systemImage: "eraser")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .disabled(boundItem == editableItem)
-                                
+                                .disabled(draft == wallpaper)
+
                                 Button {
-                                    saveProperties()
-                                    isShowingSavedInlineMessage = true
+                                    Task {
+                                        await coordinator.updateMetadata(draft)
+                                        isShowingSavedMessage = true
+                                    }
                                 } label: {
                                     Label("Save", systemImage: "checkmark")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .disabled(editableItem.videoURL.isEmpty || editableItem.previewImage.isEmpty || boundItem == editableItem)
+                                .disabled(draft == wallpaper || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 .tint(.accentColor)
                             }
+
                             Divider()
-                            if let onDelete {
-                                Button(role: .destructive) {
-                                    onDelete()
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .tint(.red)
+
+                            Button(role: .destructive) {
+                                onDelete()
+                            } label: {
+                                Label("Delete Wallpaper", systemImage: "trash")
+                                    .frame(maxWidth: .infinity)
                             }
+                            .tint(.red)
+                            .disabled(coordinator.activeImportJob != nil)
                         }
                     }
                 }
+
                 Spacer()
             }
             .padding(.horizontal)
-            .alert(for: $errorAlertItem)
-            .onChange(of: boundItem, { oldValue, newValue in
-                if oldValue.id != newValue.id {
-                    if oldValue.videoURL.isEmpty || oldValue.previewImage.isEmpty {
-                        if let oldValue = oldValue as? JsonAsset {
-                            try? jsonWallpaperCoordinator.deleteAsset(oldValue)
-                        }
+            .padding(.vertical, 8)
+        }
+        .onChange(of: wallpaper) { _, newValue in
+            draft = newValue
+        }
+        .onChange(of: isShowingSavedMessage) { _, isShowing in
+            guard isShowing else { return }
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                isShowingSavedMessage = false
+            }
+        }
+        .animation(.default, value: isShowingSavedMessage)
+    }
+
+    private var statusSummary: String {
+        let total = max(0, Int(wallpaper.durationSeconds.rounded()))
+        let duration = String(format: "%d:%02d", total / 60, total % 60)
+        return wallpaper.isTemporalHEVC
+            ? "10-bit Temporal HEVC · \(duration)"
+            : "Standard Video · \(duration)"
+    }
+
+    private var videoPreviewSection: some View {
+        let videoURL = coordinator.videoURL(for: wallpaper)
+        return Button {
+            isShowingVideoImporter = true
+        } label: {
+            LoopingVideoPlayerView(url: videoURL, revision: wallpaper.mediaRevision)
+                .aspectRatio(1, contentMode: .fit)
+                .disabled(true)
+                .overlay {
+                    Color.black.opacity(0.01)
+                }
+                .overlay(alignment: .bottom) {
+                    if isHoveringVideo {
+                        Text("Replace Video")
+                            .font(.callout.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .foregroundStyle(.white)
+                            .frame(height: 44)
+                            .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .bottom, endPoint: .top))
                     }
                 }
-                
-                if editableItem != newValue {
-                    editableItem = newValue
-                }
-            })
-            .onDisappear(perform: {
-                if boundItem.videoURL.isEmpty || boundItem.previewImage.isEmpty {
-                    if let boundItem = boundItem as? JsonAsset {
-                        try? jsonWallpaperCoordinator.deleteAsset(boundItem)
-                    }
-                }
-            })
-            .onChange(of: isShowingSavedInlineMessage) { _, newValue in
-                guard newValue else {
-                    return
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) {
-                    isShowingSavedInlineMessage = false
-                }
-            }
-            .animation(.default, value: isShowingSavedInlineMessage)
+                .clipShape(RoundedRectangle(cornerRadius: 20))
+                .onHover { isHoveringVideo = $0 }
         }
-    }
-    
-    func saveProperties() {
-        boundItem.localizedNameKey = editableItem.localizedNameKey
-        boundItem.accessibilityLabel = editableItem.accessibilityLabel
-        boundItem.preferredOrder = editableItem.preferredOrder
-        boundItem.includeInShuffle = editableItem.includeInShuffle
-        boundItem.pointsOfInterest = editableItem.pointsOfInterest
-        boundItem.showInTopLevel = editableItem.showInTopLevel
-        boundItem.videoURL = editableItem.videoURL
-        boundItem.previewImage = editableItem.previewImage
-        try? jsonWallpaperCoordinator.saveData()
-    }
-
-    private func applyThumbnailURL(_ url: URL) {
-        editableItem.previewImage = url.absoluteString
-    }
-
-}
-
-struct WallpaperVideoPlayer<A: Asset>: View {
-    @Binding var boundItem: A
-    @State private var isHovering = false
-    @State private var isShowingVideoImporter = false
-    @State private var errorAlertItem: Error?
-
-    @State var videoItem: AVPlayerItem?
-    @Environment(JsonWallpaperCoordinator.self) var jsonWallpaperCoordinator
-    
-    var body: some View {
-        Group {
-            if let videoItem {
-                Button {
-                    isShowingVideoImporter.toggle()
-                } label: {
-                    AVPlayerControllerRepresented(playerItem: videoItem)
-                        .aspectRatio(1, contentMode: .fit)
-                        .disabled(true)
-                        .overlay(content: {
-                            Color.black.opacity(0.01) // Fix selectable area bug
-                        })
-                        .overlay(alignment: .bottom, content: {
-                            if isHovering {
-                                Text("Edit")
-                                    .frame(maxWidth: .infinity)
-                                    .foregroundStyle(.white)
-                                    .frame(height: 50)
-                                    .background(LinearGradient(colors: [.primary, .clear], startPoint: .bottom, endPoint: .top))
-                            }
-                        })
-                        .clipShape(RoundedRectangle(cornerRadius: 26))
-                        .onHover { isHovering in
-                            self.isHovering = isHovering
-                        }
-                }
-            } else {
-                Button {
-                    isShowingVideoImporter.toggle()
-                } label: {
-                    RoundedRectangle(cornerRadius: 26)
-                        .aspectRatio(1, contentMode: .fit)
-                        .overlay {
-                            Text("Upload Video")
-                        }
-                }
-            }
-        }
-        .fileImporter(isPresented: $isShowingVideoImporter, allowedContentTypes: [.quickTimeMovie]) { result in
-            switch result {
-            case .success(let success):
-                boundItem.videoURL = success.absoluteString
-                updateVideo()
-            case .failure(let failure):
-                print(failure)
-                errorAlertItem = failure
-            }
-        }
-        .alert(for: $errorAlertItem)
         .buttonStyle(.plain)
+        .disabled(coordinator.activeImportJob != nil)
+        .fileImporter(
+            isPresented: $isShowingVideoImporter,
+            allowedContentTypes: [.movie, .mpeg4Movie, .quickTimeMovie]
+        ) { result in
+            switch result {
+            case .success(let url):
+                onRequestReplaceVideo(url)
+            case .failure(let error):
+                coordinator.errorAlertItem = error
+            }
+        }
         .onAssetDrop(
-            acceptedTypes: [.movie],
-            allowedExtensions: ["mov"],
+            acceptedTypes: [.movie, .mpeg4Movie, .quickTimeMovie],
+            allowedExtensions: ["mov", "mp4", "m4v"],
             perform: { url in
-                boundItem.videoURL = url.absoluteString
-                updateVideo()
+                onRequestReplaceVideo(url)
             },
             onError: { error in
-                errorAlertItem = error
+                coordinator.errorAlertItem = error
             }
         )
-        .onChange(of: boundItem.videoURL, initial: true) { oldValue, newValue in
-            guard oldValue != newValue || videoItem == nil else {
-                return
-            }
-            videoItem = boundItem.videoItem
-        }
-    }
-    
-    func updateVideo() {
-        let videoItem = boundItem.videoItem
-        self.videoItem = videoItem
-        Task {
-            do {
-                guard let thumbURL = try await ThumbnailService.shared.generateThumbnail(for: boundItem.videoURL) else { return }
-                await MainActor.run { boundItem.previewImage = thumbURL.absoluteString }
-            } catch {
-                await MainActor.run { errorAlertItem = error }
-            }
-        }
     }
 }
 
-func getApplicationSupportDirectory() -> URL? {
-    // Get the URL for the user's Application Support directory.
-    guard let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-        print("Could not find the Application Support directory.")
-        return nil
-    }
+private struct LoopingVideoPlayerView: NSViewRepresentable {
+    let url: URL
+    let revision: Int
 
-    // Get the bundle identifier of your application.
-    guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
-        print("Could not get the application's bundle identifier.")
-        return nil
-    }
-
-    // Append the bundle identifier to create a specific directory for your app.
-    let appSpecificSupportURL = appSupportURL.appendingPathComponent(bundleIdentifier)
-
-    // Create the directory if it doesn't exist.
-    do {
-        try FileManager.default.createDirectory(at: appSpecificSupportURL, withIntermediateDirectories: true, attributes: nil)
-        return appSpecificSupportURL
-    } catch {
-        print("Error creating application support directory: \(error.localizedDescription)")
-        return nil
-    }
-}
-
-private struct AVPlayerControllerRepresented: NSViewRepresentable {
-    let playerItem: AVPlayerItem
-    
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .none
         view.videoGravity = .resizeAspectFill
-        
-        // Use AVQueuePlayer for looping
+
         let queuePlayer = AVQueuePlayer()
+        queuePlayer.volume = 0
+        queuePlayer.isMuted = true
         view.player = queuePlayer
 
-        // Create looper with the provided playerItem
-        let looper = AVPlayerLooper(player: queuePlayer, templateItem: playerItem)
-        context.coordinator.looper = looper
-        context.coordinator.currentAsset = playerItem.asset
-
-        queuePlayer.volume = 0
-        queuePlayer.isMuted = false
-        queuePlayer.play()
-        
+        configurePlayer(queuePlayer, coordinator: context.coordinator)
         return view
     }
-    
+
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
         guard let queuePlayer = nsView.player as? AVQueuePlayer else { return }
-        
-        // Check if the asset has changed
-        if context.coordinator.currentAsset !== playerItem.asset {
-            // Disable the old looper to release the previous playerItem
-            context.coordinator.looper?.disableLooping()
-            context.coordinator.looper = nil
-
-            // Clear the queue
-            queuePlayer.removeAllItems()
-
-            // Create a new looper
-            let looper = AVPlayerLooper(player: queuePlayer, templateItem: playerItem)
-            context.coordinator.looper = looper
-            context.coordinator.currentAsset = playerItem.asset
-
-            queuePlayer.play()
+        if context.coordinator.loadedURL != url || context.coordinator.loadedRevision != revision {
+            configurePlayer(queuePlayer, coordinator: context.coordinator)
         }
     }
-    
+
+    private func configurePlayer(_ queuePlayer: AVQueuePlayer, coordinator: Coordinator) {
+        coordinator.looper?.disableLooping()
+        coordinator.looper = nil
+        queuePlayer.removeAllItems()
+
+        let item = AVPlayerItem(url: url)
+        let looper = AVPlayerLooper(player: queuePlayer, templateItem: item)
+        coordinator.looper = looper
+        coordinator.loadedURL = url
+        coordinator.loadedRevision = revision
+        queuePlayer.play()
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
-    
-    class Coordinator {
+
+    final class Coordinator {
         var looper: AVPlayerLooper?
-        var currentAsset: AVAsset?
+        var loadedURL: URL?
+        var loadedRevision: Int?
     }
 }

@@ -7,6 +7,7 @@
 
 import AVKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 public extension View {
     /// - Parameters:

@@ -2,233 +2,261 @@
 //  ContentView.swift
 //  VideoPaper
 //
-//  Created by Testy McTestface on 9/6/25.
-//
 
 import SwiftUI
-import SwiftData
-import AVKit
+import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Query private var sdAssets: [SDWallpaperVideo]
-    @Query private var sdCategories: [SDCategory]
-    @State var jsonWallpaperCoordinator = JsonWallpaperCoordinator()
+    @State private var coordinator = WallpaperCoordinator()
     @State private var isPresentingInspector = true
-    @State private var inspectedAsset: UUID?
-    @State private var errorAlertItem: Error?
-
-    @State var activeDragger: JsonAsset?
-    
-    @ViewBuilder
-    var assetView: some View {
-        if jsonWallpaperCoordinator.filteredAssets.isEmpty {
-            Text("You don't have any custom wallpapers. Press the + button to get started.")
-                .frame(maxWidth: .infinity,
-                       maxHeight: .infinity)
-        } else {
-            ScrollView {
-                LazyVGrid(columns: [.init(.adaptive(minimum: 150, maximum: 150))], alignment: .leading) {
-                    ReorderableForEach(jsonWallpaperCoordinator.filteredAssets.sorted(by: { $0.preferredOrder < $1.preferredOrder }), active: $activeDragger) { asset in
-                        if let thumbnailImage = asset.thumbnailImage {
-                            Button {
-                                withAnimation {
-                                    inspectedAsset = asset.id
-                                    isPresentingInspector = true
-                                }
-                            } label: {
-                                VStack {
-                                    Image(nsImage: thumbnailImage)
-                                        .resizable()
-                                        .aspectRatio(1, contentMode: .fill)
-                                        .frame(width: 150, height: 150)
-                                        .clipShape(RoundedRectangle(cornerRadius: 26))
-                                    Text(asset.localizedNameKey)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } moveAction: { from, to in
-                        for index in from {
-                            jsonWallpaperCoordinator.filteredAssets[index].preferredOrder = to
-                        }
-                    }
-                    .onChange(of: activeDragger) { oldValue, newValue in
-                        guard oldValue != newValue && newValue == nil else { return }
-                        try? jsonWallpaperCoordinator.saveData()
-                    }
-                }
-                .padding()
-            }
-        }
-    }
+    @State private var inspectedWallpaperID: UUID?
+    @State private var isShowingVideoPicker = false
+    @State private var pendingImportRequest: ImportVideoRequest?
+    @State private var activeDragger: CustomWallpaper?
 
     var body: some View {
         NavigationStack {
-            Group {
-                if jsonWallpaperCoordinator.assets.isEmpty {
-                    ProgressView("Fetching Wallpapers...")
-                } else {
-                    assetView
-                        .onAppear {
-                            loadSwiftData()
-                        }
-                        .onChange(of: jsonWallpaperCoordinator.filteredAssets) { _, newValue in
-                            for asset in newValue where !sdAssets.contains(where: { $0.id == asset.id }) {
-                                do {
-                                    let model = try asset.asModel()
-                                    modelContext.insert(model)
-                                } catch {
-                                    print("❌ Swift Data Model Saving: \(error)")
-                                }
-                            }
-                            
-                            try? modelContext.save()
-                        }
-                        .onChange(of: jsonWallpaperCoordinator.filteredCategories) { _, newValue in
-                            for category in newValue where !sdCategories.contains(where: { $0.id == category.id }) {
-                                let model = category.asModel()
-                                modelContext.insert(model)
-                            }
-                            
-                            try? modelContext.save()
-                        }
+            VStack(spacing: 0) {
+                if coordinator.isDriftDetected {
+                    driftBanner
+                }
+                if let job = coordinator.activeImportJob {
+                    importProgressBar(job: job)
+                }
+
+                Group {
+                    if !coordinator.isLoaded {
+                        ProgressView("Loading Wallpapers…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if coordinator.sortedWallpapers.isEmpty {
+                        emptyStateView
+                    } else {
+                        wallpaperGridView
+                    }
                 }
             }
             .onAssetDrop(
-                acceptedTypes: [.movie],
-                allowedExtensions: ["mov"],
+                acceptedTypes: [.movie, .mpeg4Movie, .quickTimeMovie],
+                allowedExtensions: ["mov", "mp4", "m4v"],
                 perform: { url in
-                    Task {
-                        await addNewVideo(startingVideoURL: url.absoluteString)
-                    }
+                    presentImportSheet(for: url)
                 },
                 onError: { error in
-                    errorAlertItem = error
+                    coordinator.errorAlertItem = error
                 }
             )
-
-            .inspector(isPresented: $isPresentingInspector, content: {
+            .inspector(isPresented: $isPresentingInspector) {
                 inspectorView
-                .inspectorColumnWidth(min: 200, ideal: 225, max: 400)
-            })
+                    .inspectorColumnWidth(min: 230, ideal: 260, max: 400)
+            }
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .navigation) {
+                    Button("Add Wallpaper", systemImage: "plus") {
+                        isShowingVideoPicker = true
+                    }
+                    .disabled(coordinator.activeImportJob != nil)
+                    .help("Import a video wallpaper (.mov, .mp4, .m4v)")
+                }
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button("Re-sync", systemImage: "arrow.triangle.2.circlepath") {
+                        Task { await coordinator.resyncAllToSystem() }
+                    }
+                    .disabled(coordinator.isSyncing || coordinator.activeImportJob != nil)
+                    .help("Re-sync custom wallpapers to System Settings")
+
+                    Button("Wallpaper Settings", systemImage: "photo.on.rectangle") {
+                        coordinator.openWallpaperSettings()
+                    }
+                    .help("Open System Settings > Wallpaper")
+
                     Button("\(isPresentingInspector ? "Hide" : "Show") Inspector", systemImage: "sidebar.right") {
                         isPresentingInspector.toggle()
                     }
                     .labelStyle(.iconOnly)
                 }
-                ToolbarItem(placement: .navigation) {
-                    Button("Create Wallpaper", systemImage: "plus") {
-                        Task {
-                            await addNewVideo()
-                        }
+            }
+        }
+        .fileImporter(
+            isPresented: $isShowingVideoPicker,
+            allowedContentTypes: [.movie, .mpeg4Movie, .quickTimeMovie]
+        ) { result in
+            switch result {
+            case .success(let url):
+                presentImportSheet(for: url)
+            case .failure(let error):
+                coordinator.errorAlertItem = error
+            }
+        }
+        .sheet(item: $pendingImportRequest) { request in
+            ImportVideoSheet(request: request, coordinator: coordinator) { name, preset in
+                coordinator.startImport(
+                    sourceURL: request.sourceURL,
+                    name: name,
+                    loopPreset: preset,
+                    replacingWallpaperID: request.replacingWallpaperID
+                ) { newID in
+                    withAnimation {
+                        inspectedWallpaperID = newID
+                        isPresentingInspector = true
                     }
-                    .labelStyle(.iconOnly)
                 }
             }
         }
-        .alert(for: $errorAlertItem)
-        .onAppear {
-            do {
-                try jsonWallpaperCoordinator.fetchData()
-            } catch {
-                print(error)
-            }
+        .alert(for: $coordinator.errorAlertItem)
+        .task {
+            await coordinator.load()
         }
-        .environment(jsonWallpaperCoordinator)
+        .environment(coordinator)
     }
-    
-    @ViewBuilder
-    var inspectorView: some View {
-        if let inspectedAsset {
-            let newBinding: Binding<JsonAsset?> = Binding {
-                jsonWallpaperCoordinator.assets.first(where: { $0.id == inspectedAsset })
-            } set: { newValue in
-                guard let index = jsonWallpaperCoordinator.assets.firstIndex(where: { $0.id == inspectedAsset }), let newValue else { return }
-                jsonWallpaperCoordinator.assets[index] = newValue
-            }
 
-            if let binding = Binding(newBinding) {
-                WallpaperDetailView(boundItem: binding) {
-                    self.inspectedAsset = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) {
-                        try? jsonWallpaperCoordinator.deleteAsset(for: inspectedAsset)
-                        if let sdObject = sdAssets.first(where: { $0.id == inspectedAsset }) {
-                            modelContext.delete(sdObject)
-                            try? modelContext.save()
+    private var driftBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+            Text("macOS updated its wallpaper manifest. Re-sync to restore your custom wallpapers in System Settings.")
+                .font(.callout)
+            Spacer()
+            Button("Re-sync Now") {
+                Task { await coordinator.resyncAllToSystem() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func importProgressBar(job: ActiveImportJob) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("\(job.title) — \(job.stage)")
+                        .font(.callout)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(Int((job.progress * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: job.progress, total: 1.0)
+                    .progressViewStyle(.linear)
+            }
+            Button("Cancel", role: .cancel) {
+                coordinator.cancelActiveImport()
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "film.stack")
+                .font(.system(size: 36))
+                .foregroundStyle(.secondary)
+            Text("No Custom Wallpapers")
+                .font(.title3.weight(.medium))
+            Text("Drop a .mp4, .mov, or .m4v video here, or press + to import one.")
+                .foregroundStyle(.secondary)
+            Button("Add Video Wallpaper") {
+                isShowingVideoPicker = true
+            }
+            .buttonStyle(.borderedProminent)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var wallpaperGridView: some View {
+        ScrollView {
+            LazyVGrid(columns: [.init(.adaptive(minimum: 150, maximum: 150))], alignment: .leading, spacing: 16) {
+                ReorderableForEach(coordinator.sortedWallpapers, active: $activeDragger) { wallpaper in
+                    Button {
+                        withAnimation {
+                            inspectedWallpaperID = wallpaper.id
+                            isPresentingInspector = true
+                        }
+                    } label: {
+                        VStack(spacing: 6) {
+                            Group {
+                                if let thumbnail = coordinator.thumbnailCache[wallpaper.id] {
+                                    Image(nsImage: thumbnail)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                } else {
+                                    Rectangle()
+                                        .fill(.quaternary)
+                                        .overlay {
+                                            Image(systemName: "film")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                }
+                            }
+                            .frame(width: 150, height: 150)
+                            .clipShape(RoundedRectangle(cornerRadius: 20))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 20)
+                                    .stroke(inspectedWallpaperID == wallpaper.id ? Color.accentColor : .clear, lineWidth: 3)
+                            )
+
+                            Text(wallpaper.name)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
+                    .buttonStyle(.plain)
+                } moveAction: { from, to in
+                    coordinator.reorderWallpapers(from: from, to: to)
                 }
-            } else {
-                Text("Select a Wallpaper")
+                .onChange(of: activeDragger) { oldValue, newValue in
+                    guard oldValue != nil, newValue == nil else { return }
+                    Task { await coordinator.commitReorder() }
+                }
             }
+            .padding()
+        }
+    }
+
+    @ViewBuilder
+    private var inspectorView: some View {
+        if let inspectedWallpaperID,
+           let wallpaper = coordinator.wallpapers.first(where: { $0.id == inspectedWallpaperID }) {
+            WallpaperDetailView(
+                wallpaper: wallpaper,
+                onRequestReplaceVideo: { url in
+                    pendingImportRequest = ImportVideoRequest(
+                        sourceURL: url,
+                        replacingWallpaperID: wallpaper.id,
+                        initialName: wallpaper.name
+                    )
+                },
+                onDelete: {
+                    self.inspectedWallpaperID = nil
+                    Task { await coordinator.deleteWallpaper(id: wallpaper.id) }
+                }
+            )
         } else {
             Text("Select a Wallpaper")
+                .foregroundStyle(.secondary)
         }
     }
 
-    func addNewVideo(startingVideoURL: String? = nil) async {
-        do {
-            let newId = try await jsonWallpaperCoordinator.createNewAsset(startingVideoURL: startingVideoURL)
-            self.inspectedAsset = newId
-
-           withAnimation {
-                isPresentingInspector = true
-            }
-        } catch {
-            print(error)
-        }
-    }
-
-    func loadSwiftData() {
-        let preAdjustFilteredCategories = jsonWallpaperCoordinator.filteredCategories
-        let preAdjustFilteredAssets = jsonWallpaperCoordinator.filteredAssets
-        
-        // Add missing Assets
-        for sdAsset in sdAssets where !jsonWallpaperCoordinator.assets.contains(where: { $0.id == sdAsset.id }) {
-            guard let appDir = getApplicationSupportDirectory() else { continue }
-            
-            if !FileManager.default.fileExists(atPath: sdAsset.videoURL) {
-                do {
-                    let newUrl = appDir.appending(path: "\(UUID().uuidString).mov")
-                    try sdAsset.video.write(to: newUrl)
-                    sdAsset.videoURL = newUrl.absoluteString
-                } catch {
-                    print("❌ Swift Data Video Recovery: \(error)")
-                }
-            }
-            if !FileManager.default.fileExists(atPath: sdAsset.previewImage) {
-                do {
-                    let newUrl = appDir.appending(path: "\(UUID().uuidString).png")
-                    try sdAsset.thumbnail.write(to: newUrl)
-                    sdAsset.previewImage = newUrl.absoluteString
-                } catch {
-                    print("❌ Swift Data Thumbnail Recovery: \(error)")
-                }
-            }
-            guard let category = jsonWallpaperCoordinator.filteredCategories.last else { continue }
-            sdAsset.categories = [category.id.uuidString]
-            sdAsset.subcategories = (category.subcategories ?? []).map({ $0.id.uuidString })
-            jsonWallpaperCoordinator.filteredAssets.append(sdAsset.asJson())
-        }
-        
-        for sdCategory in sdCategories where !jsonWallpaperCoordinator.categories.contains(where: { $0.id == sdCategory.id }) {
-            jsonWallpaperCoordinator.filteredCategories.append(sdCategory.asJson())
-        }
-        
-        try? modelContext.save()
-        
-        if jsonWallpaperCoordinator.filteredAssets != preAdjustFilteredAssets || jsonWallpaperCoordinator.filteredCategories != preAdjustFilteredCategories {
-            try? jsonWallpaperCoordinator.saveData()
-        }
+    private func presentImportSheet(for url: URL) {
+        guard coordinator.activeImportJob == nil else { return }
+        pendingImportRequest = ImportVideoRequest(
+            sourceURL: url,
+            replacingWallpaperID: nil,
+            initialName: url.absoluteString.readableFileName ?? ""
+        )
     }
 }
 
-
-
 #Preview {
     ContentView()
-        .modelContainer(for: SDWallpaperVideo.self, inMemory: true)
 }

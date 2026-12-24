@@ -7,7 +7,7 @@
 
 import Foundation
 import SwiftUI
-internal import UniformTypeIdentifiers
+import UniformTypeIdentifiers
 
 public typealias Reorderable = Identifiable & Equatable
 
