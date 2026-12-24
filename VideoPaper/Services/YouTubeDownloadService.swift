@@ -30,6 +30,26 @@ struct YouTubeVideoMetadata: Sendable, Equatable {
     let durationSeconds: Double
     let thumbnailURL: URL?
     let maxAvailableHeight: Int?
+    let heatmap: [HeatmapPoint]
+    let storyboard: StoryboardSpec?
+
+    init(
+        id: String,
+        title: String,
+        durationSeconds: Double,
+        thumbnailURL: URL?,
+        maxAvailableHeight: Int?,
+        heatmap: [HeatmapPoint] = [],
+        storyboard: StoryboardSpec? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.durationSeconds = durationSeconds
+        self.thumbnailURL = thumbnailURL
+        self.maxAvailableHeight = maxAvailableHeight
+        self.heatmap = heatmap
+        self.storyboard = storyboard
+    }
 }
 
 struct NormalizedVideo: Sendable {
@@ -391,9 +411,45 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
         let thumbURL = (obj["thumbnail"] as? String).flatMap(URL.init(string:))
 
         var maxHeight: Int?
+        var bestStoryboard: StoryboardSpec?
+        var bestStoryboardScore = -1
+
         if let formats = obj["formats"] as? [[String: Any]] {
-            let heights = formats.compactMap { ($0["height"] as? NSNumber)?.intValue }
-            maxHeight = heights.max()
+            let videoHeights = formats.compactMap { fmt -> Int? in
+                let ext = (fmt["ext"] as? String)?.lowercased()
+                let vcodec = (fmt["vcodec"] as? String)?.lowercased()
+                let note = (fmt["format_note"] as? String)?.lowercased()
+                if ext == "mhtml" || vcodec == "none" || note == "storyboard" {
+                    return nil
+                }
+                return (fmt["height"] as? NSNumber)?.intValue
+            }
+            maxHeight = videoHeights.max()
+
+            for fmt in formats {
+                guard let spec = parseStoryboardFormat(fmt) else { continue }
+                let cellsPerSheet = spec.rows * spec.columns
+                // Prefer dense 5x5+ sheets (e.g. sb1 160x90) that cover the video in ~3-5 sheets
+                // over ultra-sparse 3x3 sheets that require 30+ fetches.
+                let densityBonus = (cellsPerSheet >= 25 && spec.width >= 120) ? 10_000 : 0
+                let score = densityBonus + spec.width * 10 + cellsPerSheet
+                if score > bestStoryboardScore {
+                    bestStoryboardScore = score
+                    bestStoryboard = spec
+                }
+            }
+        }
+
+        var heatmapPoints: [HeatmapPoint] = []
+        if let rawHeatmap = obj["heatmap"] as? [[String: Any]] {
+            heatmapPoints = rawHeatmap.compactMap { item in
+                guard let start = (item["start_time"] as? NSNumber)?.doubleValue,
+                      let end = (item["end_time"] as? NSNumber)?.doubleValue,
+                      let val = (item["value"] as? NSNumber)?.doubleValue else {
+                    return nil
+                }
+                return HeatmapPoint(startTime: start, endTime: end, value: val)
+            }
         }
 
         return YouTubeVideoMetadata(
@@ -401,8 +457,38 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
             title: title,
             durationSeconds: duration,
             thumbnailURL: thumbURL,
-            maxAvailableHeight: maxHeight
+            maxAvailableHeight: maxHeight,
+            heatmap: heatmapPoints,
+            storyboard: bestStoryboard
         )
+    }
+
+    private static func parseStoryboardFormat(_ fmt: [String: Any]) -> StoryboardSpec? {
+        let ext = (fmt["ext"] as? String)?.lowercased()
+        let proto = (fmt["protocol"] as? String)?.lowercased()
+        let note = (fmt["format_note"] as? String)?.lowercased()
+        guard ext == "mhtml" || proto == "mhtml" || note == "storyboard" else { return nil }
+
+        guard let width = (fmt["width"] as? NSNumber)?.intValue, width > 0,
+              let height = (fmt["height"] as? NSNumber)?.intValue, height > 0,
+              let rows = (fmt["rows"] as? NSNumber)?.intValue, rows > 0,
+              let columns = (fmt["columns"] as? NSNumber)?.intValue, columns > 0,
+              let rawFragments = fmt["fragments"] as? [[String: Any]], !rawFragments.isEmpty else {
+            return nil
+        }
+
+        let fps = (fmt["fps"] as? NSNumber)?.doubleValue ?? 0.5
+        var cumulativeStart: Double = 0
+        var fragments: [StoryboardFragment] = []
+        for frag in rawFragments {
+            guard let urlStr = frag["url"] as? String, let url = URL(string: urlStr) else { continue }
+            let dur = (frag["duration"] as? NSNumber)?.doubleValue ?? (Double(rows * columns) / max(0.01, fps))
+            guard dur > 0 else { continue }
+            fragments.append(StoryboardFragment(url: url, startTime: cumulativeStart, duration: dur))
+            cumulativeStart += dur
+        }
+        guard !fragments.isEmpty else { return nil }
+        return StoryboardSpec(width: width, height: height, rows: rows, columns: columns, fps: max(0.01, fps), fragments: fragments)
     }
 
     static func mapStderrToError(_ stderr: String, exitCode: Int32) -> YouTubeDownloadError {

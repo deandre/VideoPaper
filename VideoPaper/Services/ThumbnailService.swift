@@ -67,7 +67,7 @@ struct ThumbnailService: Sendable {
         return try pngData(from: cgImage)
     }
 
-    private static func averageLuma(of cgImage: CGImage) -> Double {
+    static func averageLuma(of cgImage: CGImage) -> Double {
         let sampleW = 32
         let sampleH = 18
         var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
