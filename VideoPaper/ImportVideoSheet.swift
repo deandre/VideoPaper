@@ -4,6 +4,7 @@
 //
 
 import SwiftUI
+import CoreMedia
 
 struct ImportVideoRequest: Identifiable {
     let id = UUID()
@@ -15,18 +16,21 @@ struct ImportVideoRequest: Identifiable {
 struct ImportVideoSheet: View {
     let request: ImportVideoRequest
     let coordinator: WallpaperCoordinator
-    let onConfirm: (String, LoopPaddingPreset) -> Void
+    let onConfirm: (String, LoopPaddingPreset, CMTimeRange?) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var loopPreset: LoopPaddingPreset = .fiveMinutes
+    @State private var trimStartText = ""
+    @State private var trimEndText = ""
+    @State private var trimError: String?
     @State private var report: VideoCompatibilityReport?
     @State private var inspectionError: String?
 
     init(
         request: ImportVideoRequest,
         coordinator: WallpaperCoordinator,
-        onConfirm: @escaping (String, LoopPaddingPreset) -> Void
+        onConfirm: @escaping (String, LoopPaddingPreset, CMTimeRange?) -> Void
     ) {
         self.request = request
         self.coordinator = coordinator
@@ -68,13 +72,18 @@ struct ImportVideoSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                        if report.needsEncoding(for: loopPreset) {
+                        let hasTrim = !trimStartText.trimmingCharacters(in: .whitespaces).isEmpty ||
+                            !trimEndText.trimmingCharacters(in: .whitespaces).isEmpty
+
+                        if report.needsEncoding(for: loopPreset, hasTrimRange: hasTrim) {
                             let loops = loopPreset.loopCount(for: report.durationSeconds)
                             let targetDur = report.durationSeconds * Double(loops)
                             Label(
-                                loops > 1
-                                    ? "Will encode to 10-bit temporal HEVC (\(loops)× loop → \(formatDuration(targetDur)))"
-                                    : "Will encode to 10-bit temporal HEVC for lock/unlock stability",
+                                hasTrim
+                                    ? "Will trim and encode to 10-bit temporal HEVC"
+                                    : (loops > 1
+                                        ? "Will encode to 10-bit temporal HEVC (\(loops)× loop → \(formatDuration(targetDur)))"
+                                        : "Will encode to 10-bit temporal HEVC for lock/unlock stability"),
                                 systemImage: "sparkles"
                             )
                             .font(.caption)
@@ -101,6 +110,27 @@ struct ImportVideoSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            if let report {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Optional Trim (mm:ss)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("Start (0:00)", text: $trimStartText)
+                            .textFieldStyle(.roundedBorder)
+                        Text("to")
+                            .foregroundStyle(.secondary)
+                        TextField("End (\(formatDuration(report.durationSeconds)))", text: $trimEndText)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    if let trimError {
+                        Text(trimError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Loop Padding")
                     .font(.subheadline)
@@ -124,8 +154,7 @@ struct ImportVideoSheet: View {
                     dismiss()
                 }
                 Button(request.replacingWallpaperID == nil ? "Import" : "Replace") {
-                    onConfirm(name, loopPreset)
-                    dismiss()
+                    confirmImport()
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(report == nil || inspectionError != nil)
@@ -139,6 +168,22 @@ struct ImportVideoSheet: View {
             } catch {
                 self.inspectionError = error.localizedDescription
             }
+        }
+    }
+
+    private func confirmImport() {
+        guard let report else { return }
+        trimError = nil
+        do {
+            let trimRange = try YouTubeDownloadService.buildTimeRange(
+                startText: trimStartText,
+                endText: trimEndText,
+                totalDuration: report.durationSeconds
+            )
+            onConfirm(name, loopPreset, trimRange)
+            dismiss()
+        } catch {
+            trimError = error.localizedDescription
         }
     }
 

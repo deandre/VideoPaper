@@ -12,6 +12,7 @@ import os
 enum TemporalHEVCEncoderError: LocalizedError, Sendable {
     case noVideoTrack
     case invalidDuration(Double)
+    case invalidTimeRange
     case insufficientDiskSpace(availableGB: Double, requiredGB: Double)
     case compressionSessionCreationFailed(OSStatus)
     case readerStartFailed(String)
@@ -26,6 +27,8 @@ enum TemporalHEVCEncoderError: LocalizedError, Sendable {
             return "The selected file does not contain a readable video track."
         case .invalidDuration(let seconds):
             return "Video duration (\(String(format: "%.2f", seconds))s) is too short or invalid."
+        case .invalidTimeRange:
+            return "Trim range is outside the video bounds or shorter than 0.5 seconds."
         case .insufficientDiskSpace(let available, let required):
             return String(format: "Not enough free disk space to encode (%.1f GB available, at least %.1f GB recommended).", available, required)
         case .compressionSessionCreationFailed(let status):
@@ -60,6 +63,7 @@ struct TemporalHEVCEncoder: Sendable {
         inputURL: URL,
         outputURL: URL,
         loopPreset: LoopPaddingPreset,
+        timeRange: CMTimeRange? = nil,
         explicitLoopCount: Int? = nil,
         skipDiskSpaceCheck: Bool = false,
         onProgress: (@Sendable (Double) -> Void)? = nil
@@ -75,9 +79,32 @@ struct TemporalHEVCEncoder: Sendable {
         }
 
         let rawDuration = try await asset.load(.duration)
-        let clipDurationSeconds = CMTimeGetSeconds(rawDuration)
-        guard clipDurationSeconds.isFinite, clipDurationSeconds >= 0.5 else {
-            throw TemporalHEVCEncoderError.invalidDuration(clipDurationSeconds)
+        let rawDurationSeconds = CMTimeGetSeconds(rawDuration)
+        guard rawDurationSeconds.isFinite, rawDurationSeconds >= 0.5 else {
+            throw TemporalHEVCEncoderError.invalidDuration(rawDurationSeconds)
+        }
+
+        let clampedTimeRange: CMTimeRange?
+        let clipDurationSeconds: Double
+        if let requested = timeRange {
+            let startSec = CMTimeGetSeconds(requested.start)
+            let reqDurSec = CMTimeGetSeconds(requested.duration)
+            guard startSec.isFinite, reqDurSec.isFinite, startSec >= 0, startSec < rawDurationSeconds, reqDurSec > 0 else {
+                throw TemporalHEVCEncoderError.invalidTimeRange
+            }
+            let endSec = min(startSec + reqDurSec, rawDurationSeconds)
+            let effectiveDur = endSec - startSec
+            guard effectiveDur >= 0.5 else {
+                throw TemporalHEVCEncoderError.invalidTimeRange
+            }
+            clampedTimeRange = CMTimeRange(
+                start: CMTime(seconds: startSec, preferredTimescale: 600),
+                duration: CMTime(seconds: effectiveDur, preferredTimescale: 600)
+            )
+            clipDurationSeconds = effectiveDur
+        } else {
+            clampedTimeRange = nil
+            clipDurationSeconds = rawDurationSeconds
         }
 
         let naturalSize = try await videoTrack.load(.naturalSize)
@@ -144,7 +171,8 @@ struct TemporalHEVCEncoder: Sendable {
                     videoTrack: videoTrack,
                     useComposition: needsComposition,
                     renderSize: CGSize(width: encodeWidth, height: encodeHeight),
-                    fps: nominalFPS
+                    fps: nominalFPS,
+                    timeRange: clampedTimeRange
                 )
 
                 var passFirstPTS: CMTime?
@@ -276,9 +304,13 @@ struct TemporalHEVCEncoder: Sendable {
         videoTrack: AVAssetTrack,
         useComposition: Bool,
         renderSize: CGSize,
-        fps: Double
+        fps: Double,
+        timeRange: CMTimeRange?
     ) async throws -> (AVAssetReader, AVAssetReaderOutput) {
         let reader = try AVAssetReader(asset: asset)
+        if let timeRange {
+            reader.timeRange = timeRange
+        }
         let outputSettings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
             AVVideoColorPropertiesKey: [

@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var isPresentingInspector = true
     @State private var inspectedWallpaperID: UUID?
     @State private var isShowingVideoPicker = false
+    @State private var isShowingYouTubeSheet = false
     @State private var pendingImportRequest: ImportVideoRequest?
     @State private var activeDragger: CustomWallpaper?
 
@@ -47,13 +48,23 @@ struct ContentView: View {
             )
             .toolbar {
                 ToolbarItem(placement: .navigation) {
-                    Button {
-                        isShowingVideoPicker = true
+                    Menu {
+                        Button {
+                            isShowingVideoPicker = true
+                        } label: {
+                            Label("Import Video File…", systemImage: "film")
+                        }
+
+                        Button {
+                            isShowingYouTubeSheet = true
+                        } label: {
+                            Label("Import from YouTube…", systemImage: "link")
+                        }
                     } label: {
                         Label("Add Wallpaper", systemImage: "plus")
                     }
                     .disabled(coordinator.activeImportJob != nil)
-                    .help("Import a video wallpaper (.mov, .mp4, .m4v)")
+                    .help("Import a local video file or YouTube link")
                 }
 
                 ToolbarItem(placement: .automatic) {
@@ -103,12 +114,31 @@ struct ContentView: View {
             }
         }
         .sheet(item: $pendingImportRequest) { request in
-            ImportVideoSheet(request: request, coordinator: coordinator) { name, preset in
+            ImportVideoSheet(request: request, coordinator: coordinator) { name, preset, timeRange in
                 coordinator.startImport(
                     sourceURL: request.sourceURL,
                     name: name,
                     loopPreset: preset,
+                    timeRange: timeRange,
                     replacingWallpaperID: request.replacingWallpaperID
+                ) { newID in
+                    withAnimation {
+                        inspectedWallpaperID = newID
+                        isPresentingInspector = true
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $isShowingYouTubeSheet) {
+            ImportYouTubeSheet(coordinator: coordinator) { url, metadata, name, quality, trimRange, loopPreset, keepSource in
+                coordinator.startYouTubeImport(
+                    url: url,
+                    metadata: metadata,
+                    name: name,
+                    qualityPreset: quality,
+                    timeRange: trimRange,
+                    loopPreset: loopPreset,
+                    keepSourceFile: keepSource
                 ) { newID in
                     withAnimation {
                         inspectedWallpaperID = newID
@@ -178,10 +208,17 @@ struct ContentView: View {
                 .font(.title3.weight(.medium))
             Text("Drop a .mp4, .mov, or .m4v video here, or press + to import one.")
                 .foregroundStyle(.secondary)
-            Button("Add Video Wallpaper") {
-                isShowingVideoPicker = true
+            HStack(spacing: 10) {
+                Button("Add Video File") {
+                    isShowingVideoPicker = true
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("Import from YouTube") {
+                    isShowingYouTubeSheet = true
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.borderedProminent)
             .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

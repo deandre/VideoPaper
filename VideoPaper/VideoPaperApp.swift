@@ -22,6 +22,7 @@ final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Self.sharedCoordinator?.cancelActiveImport()
         Self.sharedCoordinator?.shutdownDesktopPlayback()
     }
 }

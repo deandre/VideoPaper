@@ -25,6 +25,7 @@ actor WallpaperLibraryStore {
     var manifestURL: URL { baseDirectoryURL.appending(path: "library.json") }
     var videosDirectoryURL: URL { baseDirectoryURL.appending(path: "videos", directoryHint: .isDirectory) }
     var thumbnailsDirectoryURL: URL { baseDirectoryURL.appending(path: "thumbnails", directoryHint: .isDirectory) }
+    var sourcesDirectoryURL: URL { baseDirectoryURL.appending(path: "sources", directoryHint: .isDirectory) }
     var tempDirectoryURL: URL { baseDirectoryURL.appending(path: "tmp", directoryHint: .isDirectory) }
     var backupsDirectoryURL: URL { baseDirectoryURL.appending(path: "backups", directoryHint: .isDirectory) }
 
@@ -121,6 +122,37 @@ actor WallpaperLibraryStore {
     func saveThumbnail(_ pngData: Data, for wallpaper: CustomWallpaper) throws {
         try Self.ensureDirectories(at: baseDirectoryURL)
         try pngData.write(to: thumbnailURL(for: wallpaper), options: .atomic)
+    }
+
+    /// Saves a downloaded source clip (e.g. from YouTube) into `~/VideoPaper/sources/` with a sanitized filename.
+    /// Overwrites an existing file for the same videoID so re-trimming doesn't create duplicates.
+    @discardableResult
+    func saveSourceFile(from stagedURL: URL, title: String, videoID: String) throws -> URL {
+        try Self.ensureDirectories(at: baseDirectoryURL)
+        let fm = FileManager.default
+        let ext = stagedURL.pathExtension.isEmpty ? "mp4" : stagedURL.pathExtension.lowercased()
+        let sanitizedTitle = Self.sanitizeFilename(title)
+        let sanitizedID = Self.sanitizeFilename(videoID)
+        let filename = "\(sanitizedTitle) [\(sanitizedID)].\(ext)"
+        let destURL = sourcesDirectoryURL.appending(path: filename)
+        if fm.fileExists(atPath: destURL.path) {
+            try fm.removeItem(at: destURL)
+        }
+        try fm.copyItem(at: stagedURL, to: destURL)
+        return destURL
+    }
+
+    private static func sanitizeFilename(_ raw: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+            .union(.controlCharacters)
+            .union(.newlines)
+        let cleaned = raw
+            .components(separatedBy: invalid)
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        let collapsed = cleaned.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        if collapsed.isEmpty { return "video" }
+        return String(collapsed.prefix(80))
     }
 
     func deleteMedia(for wallpaper: CustomWallpaper) {

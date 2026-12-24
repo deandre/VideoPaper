@@ -260,4 +260,44 @@ struct TemporalHEVCEncoderTests {
             #expect(!FileManager.default.fileExists(atPath: outputURL.path))
         }
     }
+
+    @Test func trimsTimeRangeAndComputesLoopCountFromTrimmedDuration() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "VPTrimTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let inputURL = dir.appending(path: "three_sec.mov")
+        let outputURL = dir.appending(path: "trimmed_looped.mov")
+        try await Self.createSyntheticVideo(at: inputURL, width: 320, height: 180, fps: 24, frameCount: 72)
+
+        let trimRange = CMTimeRange(
+            start: CMTime(seconds: 0.5, preferredTimescale: 600),
+            duration: CMTime(seconds: 1.5, preferredTimescale: 600)
+        )
+        let result = try await TemporalHEVCEncoder.encode(
+            inputURL: inputURL,
+            outputURL: outputURL,
+            loopPreset: .off,
+            timeRange: trimRange,
+            explicitLoopCount: 2,
+            skipDiskSpaceCheck: true
+        )
+
+        #expect(result.durationSeconds > 2.6 && result.durationSeconds < 3.4)
+        let report = try await QuickTimeAtomInspector.inspect(url: outputURL)
+        #expect(report.hasTemporalSampleGroups == true)
+        #expect(report.is10BitHEVC == true)
+
+        // Invalid timeRange (<0.5s) must throw invalidTimeRange
+        let tooShort = CMTimeRange(start: .zero, duration: CMTime(seconds: 0.2, preferredTimescale: 600))
+        await #expect(throws: TemporalHEVCEncoderError.self) {
+            _ = try await TemporalHEVCEncoder.encode(
+                inputURL: inputURL,
+                outputURL: dir.appending(path: "bad.mov"),
+                loopPreset: .off,
+                timeRange: tooShort,
+                skipDiskSpaceCheck: true
+            )
+        }
+    }
 }

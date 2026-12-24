@@ -6,6 +6,7 @@
 import Foundation
 import AppKit
 import SwiftUI
+import CoreMedia
 
 struct ActiveImportJob: Identifiable, Equatable {
     let id = UUID()
@@ -39,6 +40,7 @@ final class WallpaperCoordinator {
     private let settingsStore: DesktopPlaybackSettingsStore
     private let policyMonitor: DesktopPlaybackPolicyMonitor?
     private let launchAgentManager: LaunchAgentManager
+    private let youTubeDownloader: any YouTubeDownloading
     private let restartServices: @Sendable () async throws -> Void
 
     private var systemConditions = SystemPlaybackConditions()
@@ -76,6 +78,7 @@ final class WallpaperCoordinator {
         policyMonitor: DesktopPlaybackPolicyMonitor? = nil,
         enablePolicyMonitor: Bool = true,
         launchAgentManager: LaunchAgentManager = LaunchAgentManager(),
+        youTubeDownloader: any YouTubeDownloading = YouTubeDownloadService(),
         restartServices: (@Sendable () async throws -> Void)? = nil
     ) {
         let resolvedLibrary: WallpaperLibraryStore
@@ -95,6 +98,7 @@ final class WallpaperCoordinator {
         self.settingsStore = settingsStore
         self.policyMonitor = policyMonitor ?? (enablePolicyMonitor ? DesktopPlaybackPolicyMonitor() : nil)
         self.launchAgentManager = launchAgentManager
+        self.youTubeDownloader = youTubeDownloader
         self.restartServices = restartServices ?? {
             try await WallpaperServiceRestarter.restartWallpaperServices()
         }
@@ -248,10 +252,19 @@ final class WallpaperCoordinator {
         try await QuickTimeAtomInspector.inspect(url: url)
     }
 
+    func isYtDlpAvailable() -> Bool {
+        youTubeDownloader.locateYtDlp() != nil
+    }
+
+    func fetchYouTubeMetadata(for url: URL) async throws -> YouTubeVideoMetadata {
+        try await youTubeDownloader.fetchMetadata(for: url)
+    }
+
     func startImport(
         sourceURL: URL,
         name: String,
         loopPreset: LoopPaddingPreset,
+        timeRange: CMTimeRange? = nil,
         replacingWallpaperID: UUID? = nil,
         onComplete: ((UUID) -> Void)? = nil
     ) {
@@ -269,11 +282,49 @@ final class WallpaperCoordinator {
 
         importTask = Task { [weak self] in
             guard let self else { return }
-            await self.runImport(
+            await self.runLocalImport(
                 sourceURL: sourceURL,
                 displayName: displayName,
                 loopPreset: loopPreset,
+                timeRange: timeRange,
                 replacingWallpaperID: replacingWallpaperID,
+                onComplete: onComplete
+            )
+        }
+    }
+
+    func startYouTubeImport(
+        url: URL,
+        metadata: YouTubeVideoMetadata,
+        name: String,
+        qualityPreset: YouTubeQualityPreset,
+        timeRange: CMTimeRange?,
+        loopPreset: LoopPaddingPreset,
+        keepSourceFile: Bool,
+        onComplete: ((UUID) -> Void)? = nil
+    ) {
+        guard activeImportJob == nil else { return }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = trimmedName.isEmpty ? metadata.title : trimmedName
+
+        activeImportJob = ActiveImportJob(
+            title: displayName,
+            replacingWallpaperID: nil,
+            progress: 0,
+            stage: "Downloading from YouTube…"
+        )
+
+        importTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runYouTubeImport(
+                url: url,
+                metadata: metadata,
+                displayName: displayName,
+                qualityPreset: qualityPreset,
+                timeRange: timeRange,
+                loopPreset: loopPreset,
+                keepSourceFile: keepSourceFile,
                 onComplete: onComplete
             )
         }
@@ -284,10 +335,11 @@ final class WallpaperCoordinator {
         importTask = nil
     }
 
-    private func runImport(
+    private func runLocalImport(
         sourceURL: URL,
         displayName: String,
         loopPreset: LoopPaddingPreset,
+        timeRange: CMTimeRange?,
         replacingWallpaperID: UUID?,
         onComplete: ((UUID) -> Void)?
     ) async {
@@ -303,95 +355,201 @@ final class WallpaperCoordinator {
         }
 
         do {
-            let report = try await QuickTimeAtomInspector.inspect(url: sourceURL)
-            try Task.checkCancellation()
-
             let staging = try await libraryStore.makeStagingDirectory(for: targetID)
             stagingDir = staging
-            let stagedVideoURL = staging.appending(path: "\(targetID.uuidString.uppercased()).mov")
-
-            let finalDuration: Double
-            if report.needsEncoding(for: loopPreset) {
-                let loops = loopPreset.loopCount(for: report.durationSeconds)
-                activeImportJob?.stage = loops > 1
-                    ? "Encoding 10-bit temporal HEVC (\(loops)× loop)…"
-                    : "Encoding 10-bit temporal HEVC…"
-
-                let result = try await TemporalHEVCEncoder.encode(
-                    inputURL: sourceURL,
-                    outputURL: stagedVideoURL,
-                    loopPreset: loopPreset,
-                    onProgress: { [weak self] progress in
-                        Task { @MainActor [weak self] in
-                            self?.activeImportJob?.progress = progress
-                        }
-                    }
-                )
-                finalDuration = result.durationSeconds
-            } else {
-                activeImportJob?.stage = "Copying compatible temporal HEVC video…"
-                activeImportJob?.progress = 0.6
-                try FileManager.default.copyItem(at: sourceURL, to: stagedVideoURL)
-                finalDuration = report.durationSeconds
-            }
-
-            try Task.checkCancellation()
-            activeImportJob?.stage = "Generating thumbnail…"
-            activeImportJob?.progress = 0.96
-
-            let thumbData = try await ThumbnailService.generatePNGData(for: stagedVideoURL)
-
-            try Task.checkCancellation()
-            activeImportJob?.stage = "Syncing to System Settings…"
-            activeImportJob?.progress = 0.99
-
-            let updatedWallpaper: CustomWallpaper
-            if let replacingID = replacingWallpaperID,
-               let idx = wallpapers.firstIndex(where: { $0.id == replacingID }) {
-                var existing = wallpapers[idx]
-                existing.mediaRevision += 1
-                existing.durationSeconds = finalDuration
-                existing.isTemporalHEVC = true
-                if !displayName.isEmpty && existing.name.isEmpty {
-                    existing.name = displayName
-                }
-                try await libraryStore.commitMedia(for: existing, stagedVideoURL: stagedVideoURL, thumbnailPNGData: thumbData)
-                wallpapers[idx] = existing
-                updatedWallpaper = existing
-
-                // Reload desktop playback specifically on video replacement (not thumbnail-only edits)
-                if desktopPlaybackSettings.isEnabled && desktopPlaybackSettings.activeWallpaperID == existing.id {
-                    desktopPlayback.start(videoURL: libraryStore.videoURL(for: existing), revision: existing.mediaRevision)
-                    applyDesktopPlaybackPolicy()
-                }
-            } else {
-                let nextOrder = (wallpapers.map(\.preferredOrder).max() ?? -1) + 1
-                let created = CustomWallpaper(
-                    id: targetID,
-                    name: displayName,
-                    showInTopLevel: true,
-                    includeInShuffle: false,
-                    preferredOrder: nextOrder,
-                    mediaRevision: 1,
-                    durationSeconds: finalDuration,
-                    isTemporalHEVC: true
-                )
-                try await libraryStore.commitMedia(for: created, stagedVideoURL: stagedVideoURL, thumbnailPNGData: thumbData)
-                wallpapers.append(created)
-                updatedWallpaper = created
-            }
-
-            if let image = NSImage(data: thumbData) {
-                thumbnailCache[updatedWallpaper.id] = image
-            }
-
-            try await persistAndSync(forceMediaIDs: [updatedWallpaper.id])
-            onComplete?(updatedWallpaper.id)
+            try await encodeAndCommit(
+                sourceURL: sourceURL,
+                targetID: targetID,
+                stagingDir: staging,
+                displayName: displayName,
+                loopPreset: loopPreset,
+                timeRange: timeRange,
+                replacingWallpaperID: replacingWallpaperID,
+                progressRange: 0.0...0.95,
+                onComplete: onComplete
+            )
         } catch is CancellationError {
-            // User canceled cleanly; defer cleans staging directory
+            // User canceled cleanly
         } catch {
             self.errorAlertItem = error
         }
+    }
+
+    private func runYouTubeImport(
+        url: URL,
+        metadata: YouTubeVideoMetadata,
+        displayName: String,
+        qualityPreset: YouTubeQualityPreset,
+        timeRange: CMTimeRange?,
+        loopPreset: LoopPaddingPreset,
+        keepSourceFile: Bool,
+        onComplete: ((UUID) -> Void)?
+    ) async {
+        let targetID = UUID()
+        var stagingDir: URL?
+
+        defer {
+            if let stagingDir {
+                Task { await libraryStore.removeItemIfExists(at: stagingDir) }
+            }
+            self.activeImportJob = nil
+            self.importTask = nil
+        }
+
+        do {
+            let staging = try await libraryStore.makeStagingDirectory(for: targetID)
+            stagingDir = staging
+
+            let downloadedURL = try await youTubeDownloader.download(
+                url: url,
+                maxHeight: qualityPreset.rawValue,
+                outputDirectory: staging,
+                onProgress: { [weak self] fraction in
+                    Task { @MainActor [weak self] in
+                        if let fraction {
+                            self?.activeImportJob?.progress = fraction * 0.40
+                            self?.activeImportJob?.stage = "Downloading from YouTube (\(Int((fraction * 100).rounded()))%)…"
+                        } else {
+                            self?.activeImportJob?.stage = "Downloading from YouTube…"
+                        }
+                    }
+                }
+            )
+
+            try Task.checkCancellation()
+
+            if keepSourceFile {
+                _ = try await libraryStore.saveSourceFile(
+                    from: downloadedURL,
+                    title: displayName,
+                    videoID: metadata.id
+                )
+            }
+
+            activeImportJob?.stage = "Preparing video for encoding…"
+            activeImportJob?.progress = 0.42
+
+            let normalized = try await youTubeDownloader.normalizeIfNeeded(
+                inputURL: downloadedURL,
+                trimRange: timeRange,
+                outputDirectory: staging
+            )
+            try Task.checkCancellation()
+
+            let remainingTrimRange = normalized.wasPreTrimmed ? nil : timeRange
+            try await encodeAndCommit(
+                sourceURL: normalized.url,
+                targetID: targetID,
+                stagingDir: staging,
+                displayName: displayName,
+                loopPreset: loopPreset,
+                timeRange: remainingTrimRange,
+                replacingWallpaperID: nil,
+                progressRange: 0.45...0.95,
+                onComplete: onComplete
+            )
+        } catch is CancellationError {
+            // User canceled cleanly
+        } catch {
+            self.errorAlertItem = error
+        }
+    }
+
+    private func encodeAndCommit(
+        sourceURL: URL,
+        targetID: UUID,
+        stagingDir: URL,
+        displayName: String,
+        loopPreset: LoopPaddingPreset,
+        timeRange: CMTimeRange?,
+        replacingWallpaperID: UUID?,
+        progressRange: ClosedRange<Double>,
+        onComplete: ((UUID) -> Void)?
+    ) async throws {
+        let report = try await QuickTimeAtomInspector.inspect(url: sourceURL)
+        try Task.checkCancellation()
+
+        let stagedVideoURL = stagingDir.appending(path: "\(targetID.uuidString.uppercased()).mov")
+        let effectiveDuration = timeRange.map { CMTimeGetSeconds($0.duration) } ?? report.durationSeconds
+
+        let finalDuration: Double
+        if report.needsEncoding(for: loopPreset, hasTrimRange: timeRange != nil) {
+            let loops = loopPreset.loopCount(for: effectiveDuration)
+            activeImportJob?.stage = loops > 1
+                ? "Encoding 10-bit temporal HEVC (\(loops)× loop)…"
+                : "Encoding 10-bit temporal HEVC…"
+
+            let span = progressRange.upperBound - progressRange.lowerBound
+            let result = try await TemporalHEVCEncoder.encode(
+                inputURL: sourceURL,
+                outputURL: stagedVideoURL,
+                loopPreset: loopPreset,
+                timeRange: timeRange,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.activeImportJob?.progress = progressRange.lowerBound + (progress * span)
+                    }
+                }
+            )
+            finalDuration = result.durationSeconds
+        } else {
+            activeImportJob?.stage = "Copying compatible temporal HEVC video…"
+            activeImportJob?.progress = progressRange.lowerBound + (progressRange.upperBound - progressRange.lowerBound) * 0.6
+            try FileManager.default.copyItem(at: sourceURL, to: stagedVideoURL)
+            finalDuration = report.durationSeconds
+        }
+
+        try Task.checkCancellation()
+        activeImportJob?.stage = "Generating thumbnail…"
+        activeImportJob?.progress = 0.96
+
+        let thumbData = try await ThumbnailService.generatePNGData(for: stagedVideoURL)
+
+        try Task.checkCancellation()
+        activeImportJob?.stage = "Syncing to System Settings…"
+        activeImportJob?.progress = 0.99
+
+        let updatedWallpaper: CustomWallpaper
+        if let replacingID = replacingWallpaperID,
+           let idx = wallpapers.firstIndex(where: { $0.id == replacingID }) {
+            var existing = wallpapers[idx]
+            existing.mediaRevision += 1
+            existing.durationSeconds = finalDuration
+            existing.isTemporalHEVC = true
+            if !displayName.isEmpty && existing.name.isEmpty {
+                existing.name = displayName
+            }
+            try await libraryStore.commitMedia(for: existing, stagedVideoURL: stagedVideoURL, thumbnailPNGData: thumbData)
+            wallpapers[idx] = existing
+            updatedWallpaper = existing
+
+            if desktopPlaybackSettings.isEnabled && desktopPlaybackSettings.activeWallpaperID == existing.id {
+                desktopPlayback.start(videoURL: libraryStore.videoURL(for: existing), revision: existing.mediaRevision)
+                applyDesktopPlaybackPolicy()
+            }
+        } else {
+            let nextOrder = (wallpapers.map(\.preferredOrder).max() ?? -1) + 1
+            let created = CustomWallpaper(
+                id: targetID,
+                name: displayName,
+                showInTopLevel: true,
+                includeInShuffle: false,
+                preferredOrder: nextOrder,
+                mediaRevision: 1,
+                durationSeconds: finalDuration,
+                isTemporalHEVC: true
+            )
+            try await libraryStore.commitMedia(for: created, stagedVideoURL: stagedVideoURL, thumbnailPNGData: thumbData)
+            wallpapers.append(created)
+            updatedWallpaper = created
+        }
+
+        if let image = NSImage(data: thumbData) {
+            thumbnailCache[updatedWallpaper.id] = image
+        }
+
+        try await persistAndSync(forceMediaIDs: [updatedWallpaper.id])
+        onComplete?(updatedWallpaper.id)
     }
 
     func updateMetadata(_ wallpaper: CustomWallpaper) async {

@@ -81,9 +81,15 @@ private final class DesktopPlayerView: NSView {
 
     override func layout() {
         super.layout()
+        if let rootLayer = layer, playerLayer.superlayer !== rootLayer {
+            rootLayer.addSublayer(playerLayer)
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
+        if let scale = window?.backingScaleFactor {
+            playerLayer.contentsScale = scale
+        }
         CATransaction.commit()
     }
 
