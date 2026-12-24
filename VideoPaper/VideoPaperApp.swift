@@ -10,6 +10,7 @@ import AppKit
 final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
     static weak var sharedCoordinator: WallpaperCoordinator?
     static var openMainWindowAction: (() -> Void)?
+    private static var allowExplicitQuit = false
 
     private var windowCloseObserver: NSObjectProtocol?
 
@@ -26,6 +27,73 @@ final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let explicit = Self.allowExplicitQuit
+        Self.allowExplicitQuit = false
+
+        let hasActiveWallpaper = Self.sharedCoordinator?.activeDesktopWallpaper != nil
+        let isSystemQuit = Self.isCurrentEventSystemPowerOrLogout()
+
+        if Self.shouldInterceptTermination(
+            explicitQuit: explicit,
+            hasActiveDesktopWallpaper: hasActiveWallpaper,
+            isSystemPowerOrLogoutEvent: isSystemQuit
+        ) {
+            Self.dismissMainWindowsToMenuBar()
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+
+    static func shouldInterceptTermination(
+        explicitQuit: Bool,
+        hasActiveDesktopWallpaper: Bool,
+        isSystemPowerOrLogoutEvent: Bool
+    ) -> Bool {
+        if explicitQuit || isSystemPowerOrLogoutEvent {
+            return false
+        }
+        return hasActiveDesktopWallpaper
+    }
+
+    static func quitExplicitly() {
+        allowExplicitQuit = true
+        NSApp.terminate(nil)
+    }
+
+    static func dismissMainWindowsToMenuBar() {
+        let mainWindows = NSApp.windows.filter { isMainAppWindow($0) && ($0.isVisible || $0.isMiniaturized) }
+        if mainWindows.isEmpty {
+            scheduleAccessoryPolicyIfNoMainWindows()
+        } else {
+            for window in mainWindows {
+                window.close()
+            }
+        }
+    }
+
+    private static func isCurrentEventSystemPowerOrLogout() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else {
+            return false
+        }
+        let reasonDesc = event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+            ?? event.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+        guard let reasonDesc else {
+            return false
+        }
+        let rawCode = reasonDesc.enumCodeValue != 0 ? reasonDesc.enumCodeValue : reasonDesc.typeCodeValue
+        let systemReasons: Set<OSType> = [
+            OSType(kAEShutDown),
+            OSType(kAERestart),
+            OSType(kAEQuitAll),
+            OSType(kAELogOut),
+            OSType(kAEReallyLogOut),
+            OSType(kAEShowRestartDialog),
+            OSType(kAEShowShutdownDialog)
+        ]
+        return systemReasons.contains(rawCode)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -130,6 +198,19 @@ struct VideoPaperApp: App {
         .defaultLaunchBehavior(isBackgroundLaunch ? .suppressed : .automatic)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .appTermination) {
+                if coordinator?.activeDesktopWallpaper != nil {
+                    Button("Close to Menu Bar") {
+                        VideoPaperAppDelegate.dismissMainWindowsToMenuBar()
+                    }
+                    .keyboardShortcut("q")
+                } else {
+                    Button("Quit VideoPaper") {
+                        VideoPaperAppDelegate.quitExplicitly()
+                    }
+                    .keyboardShortcut("q")
+                }
+            }
         }
 
         MenuBarExtra(isInserted: .constant(!isRunningTests)) {
@@ -226,9 +307,8 @@ struct VideoPaperApp: App {
         Divider()
 
         Button("Quit VideoPaper") {
-            NSApp.terminate(nil)
+            VideoPaperAppDelegate.quitExplicitly()
         }
-        .keyboardShortcut("q")
     }
 
     private func registerOpenMainWindowAction() {

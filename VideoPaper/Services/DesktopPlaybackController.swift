@@ -209,9 +209,15 @@ final class DesktopPlaybackController: DesktopPlaybackControlling {
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            let failedItem = notification.object as? AVPlayerItem
             Task { @MainActor [weak self] in
                 guard let self, let activeURL = self.currentVideoURL, self.shouldBePlaying else { return }
+                if let failedItem {
+                    let ownsItem = (self.playerLooper?.loopingPlayerItems.contains(failedItem) == true)
+                        || (self.queuePlayer?.items().contains(failedItem) == true)
+                    guard ownsItem else { return }
+                }
                 self.rebuildPlayer(for: activeURL)
                 self.queuePlayer?.play()
             }

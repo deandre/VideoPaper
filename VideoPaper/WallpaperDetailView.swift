@@ -224,6 +224,14 @@ struct WallpaperDetailView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
+                    if let active = coordinator.activeDesktopWallpaper {
+                        Label("Live on desktop: \(active.name)", systemImage: "play.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
                     Button {
                         coordinator.startDesktopPlayback(for: wallpaper.id)
                     } label: {
@@ -318,6 +326,18 @@ private struct LoopingVideoPlayerView: NSViewRepresentable {
         if context.coordinator.loadedURL != url || context.coordinator.loadedRevision != revision {
             configurePlayer(queuePlayer, coordinator: context.coordinator)
         }
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Coordinator) {
+        coordinator.looper?.disableLooping()
+        coordinator.looper = nil
+        coordinator.loadedURL = nil
+        coordinator.loadedRevision = nil
+        if let queuePlayer = nsView.player as? AVQueuePlayer {
+            queuePlayer.pause()
+            queuePlayer.removeAllItems()
+        }
+        nsView.player = nil
     }
 
     private func configurePlayer(_ queuePlayer: AVQueuePlayer, coordinator: Coordinator) {

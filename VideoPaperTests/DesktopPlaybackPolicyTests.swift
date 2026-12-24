@@ -222,6 +222,36 @@ struct DesktopPlaybackPolicyTests {
         #expect(settingsStore.load().activeWallpaperID == nil)
     }
 
+    @Test @MainActor func terminationInterceptionPolicyAllowsExplicitIdleAndSystemQuits() {
+        // Intercepts accidental Quit only when desktop playback is active and quit is neither explicit nor system-initiated
+        #expect(VideoPaperAppDelegate.shouldInterceptTermination(
+            explicitQuit: false,
+            hasActiveDesktopWallpaper: true,
+            isSystemPowerOrLogoutEvent: false
+        ) == true)
+
+        // Menu bar explicit Quit always terminates
+        #expect(VideoPaperAppDelegate.shouldInterceptTermination(
+            explicitQuit: true,
+            hasActiveDesktopWallpaper: true,
+            isSystemPowerOrLogoutEvent: false
+        ) == false)
+
+        // Idle (no active desktop wallpaper) always terminates
+        #expect(VideoPaperAppDelegate.shouldInterceptTermination(
+            explicitQuit: false,
+            hasActiveDesktopWallpaper: false,
+            isSystemPowerOrLogoutEvent: false
+        ) == false)
+
+        // macOS logout/restart/shutdown always terminates
+        #expect(VideoPaperAppDelegate.shouldInterceptTermination(
+            explicitQuit: false,
+            hasActiveDesktopWallpaper: true,
+            isSystemPowerOrLogoutEvent: true
+        ) == false)
+    }
+
     @Test @MainActor func loadReconcilesStaleActiveWallpaperID() async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "VPStaleActiveTests-\(UUID().uuidString)", directoryHint: .isDirectory)

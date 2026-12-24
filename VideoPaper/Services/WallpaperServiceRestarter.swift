@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import AppKit
 
 enum WallpaperServiceRestartError: LocalizedError, Sendable {
     case failedToRestartAgent(Int32)
@@ -17,17 +18,35 @@ enum WallpaperServiceRestartError: LocalizedError, Sendable {
 }
 
 struct WallpaperServiceRestarter: Sendable {
-    private static let targetProcesses = [
+    private static let backgroundProcesses = [
         "WallpaperAerialsExtension",
         "WallpaperImageExtension",
         "WallpaperLegacyExtension",
-        "Wallpaper",
         "WallpaperAgent"
     ]
 
+    private static let settingsPaneProcess = "Wallpaper"
+
+    static func targetProcesses(isSystemSettingsRunning: Bool) -> [String] {
+        if isSystemSettingsRunning {
+            return backgroundProcesses
+        }
+        return [
+            "WallpaperAerialsExtension",
+            "WallpaperImageExtension",
+            "WallpaperLegacyExtension",
+            settingsPaneProcess,
+            "WallpaperAgent"
+        ]
+    }
+
     @concurrent
     static func restartWallpaperServices() async throws {
-        for processName in targetProcesses {
+        let isSettingsRunning = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.apple.systempreferences")
+            .contains { !$0.isTerminated }
+
+        for processName in targetProcesses(isSystemSettingsRunning: isSettingsRunning) {
             let status = try runPkill(exactName: processName)
             // Exit code 0 = signaled, 1 = no matching processes (normal when System Settings is closed)
             if status != 0 && status != 1 && processName == "WallpaperAgent" {
