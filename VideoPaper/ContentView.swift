@@ -45,36 +45,50 @@ struct ContentView: View {
                     coordinator.errorAlertItem = error
                 }
             )
-            .inspector(isPresented: $isPresentingInspector) {
-                inspectorView
-                    .inspectorColumnWidth(min: 230, ideal: 260, max: 400)
-            }
             .toolbar {
                 ToolbarItem(placement: .navigation) {
-                    Button("Add Wallpaper", systemImage: "plus") {
+                    Button {
                         isShowingVideoPicker = true
+                    } label: {
+                        Label("Add Wallpaper", systemImage: "plus")
                     }
                     .disabled(coordinator.activeImportJob != nil)
                     .help("Import a video wallpaper (.mov, .mp4, .m4v)")
                 }
 
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button("Re-sync", systemImage: "arrow.triangle.2.circlepath") {
+                ToolbarItem(placement: .automatic) {
+                    Button {
                         Task { await coordinator.resyncAllToSystem() }
+                    } label: {
+                        Label("Re-sync", systemImage: "arrow.triangle.2.circlepath")
+                            .labelStyle(.titleAndIcon)
                     }
                     .disabled(coordinator.isSyncing || coordinator.activeImportJob != nil)
                     .help("Re-sync custom wallpapers to System Settings")
+                }
 
-                    Button("Wallpaper Settings", systemImage: "photo.on.rectangle") {
+                ToolbarItem(placement: .automatic) {
+                    Button {
                         coordinator.openWallpaperSettings()
+                    } label: {
+                        Label("Wallpaper Settings", systemImage: "photo.on.rectangle")
+                            .labelStyle(.titleAndIcon)
                     }
                     .help("Open System Settings > Wallpaper")
+                }
 
-                    Button("\(isPresentingInspector ? "Hide" : "Show") Inspector", systemImage: "sidebar.right") {
+                ToolbarItem(placement: .automatic) {
+                    Button {
                         isPresentingInspector.toggle()
+                    } label: {
+                        Label("\(isPresentingInspector ? "Hide" : "Show") Inspector", systemImage: "sidebar.right")
                     }
                     .labelStyle(.iconOnly)
                 }
+            }
+            .inspector(isPresented: $isPresentingInspector) {
+                inspectorView
+                    .inspectorColumnWidth(min: 230, ideal: 260, max: 400)
             }
         }
         .fileImporter(

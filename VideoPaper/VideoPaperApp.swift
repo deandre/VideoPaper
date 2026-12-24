@@ -18,5 +18,6 @@ struct VideoPaperApp: App {
                 ContentView()
             }
         }
+        .defaultSize(width: 860, height: 560)
     }
 }
