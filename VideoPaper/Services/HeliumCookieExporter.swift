@@ -94,7 +94,8 @@ struct HeliumCookieExporter: Sendable {
 
         let ciphertext = encryptedValue.dropFirst(3)
         let iv = Data(repeating: 0x20, count: kCCBlockSizeAES128) // 16 ASCII spaces
-        var output = Data(count: ciphertext.count + kCCBlockSizeAES128)
+        let outputCapacity = ciphertext.count + kCCBlockSizeAES128
+        var output = Data(count: outputCapacity)
         var numBytesDecrypted: size_t = 0
 
         let status = output.withUnsafeMutableBytes { outPtr in
@@ -108,7 +109,7 @@ struct HeliumCookieExporter: Sendable {
                             keyPtr.baseAddress, key.count,
                             ivPtr.baseAddress,
                             cipherPtr.baseAddress, ciphertext.count,
-                            outPtr.baseAddress, output.count,
+                            outPtr.baseAddress, outputCapacity,
                             &numBytesDecrypted
                         )
                     }
