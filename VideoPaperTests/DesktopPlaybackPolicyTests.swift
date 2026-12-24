@@ -16,6 +16,7 @@ private final class MockDesktopPlaybackController: DesktopPlaybackControlling {
 
     private(set) var startCalls: [StartCall] = []
     private(set) var playStates: [Bool] = []
+    private(set) var ensureVisibleCount = 0
     private(set) var stopCount = 0
 
     func start(videoURL: URL, revision: Int) {
@@ -24,6 +25,10 @@ private final class MockDesktopPlaybackController: DesktopPlaybackControlling {
 
     func setPlaying(_ shouldPlay: Bool) {
         playStates.append(shouldPlay)
+    }
+
+    func ensureWindowsVisible() {
+        ensureVisibleCount += 1
     }
 
     func stop() {
@@ -124,6 +129,26 @@ struct DesktopPlaybackPolicyTests {
         try manager.setEnabled(true)
         #expect(manager.isEnabled == true)
         #expect(FileManager.default.fileExists(atPath: manager.plistURL.path))
+
+        let plistData = try Data(contentsOf: manager.plistURL)
+        let plistDict = try #require(PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
+        let args = try #require(plistDict["ProgramArguments"] as? [String])
+        #expect(args == ["/Applications/VideoPaper.app/Contents/MacOS/VideoPaper", "--background"])
+
+        // Verify refreshIfEnabled upgrades a legacy plist missing --background
+        let legacyPlist: [String: Any] = [
+            "Label": LaunchAgentManager.label,
+            "ProgramArguments": ["/Applications/VideoPaper.app/Contents/MacOS/VideoPaper"],
+            "RunAtLoad": true
+        ]
+        let legacyData = try PropertyListSerialization.data(fromPropertyList: legacyPlist, format: .xml, options: 0)
+        try legacyData.write(to: manager.plistURL, options: .atomic)
+
+        try manager.refreshIfEnabled()
+        let upgradedData = try Data(contentsOf: manager.plistURL)
+        let upgradedDict = try #require(PropertyListSerialization.propertyList(from: upgradedData, options: [], format: nil) as? [String: Any])
+        let upgradedArgs = try #require(upgradedDict["ProgramArguments"] as? [String])
+        #expect(upgradedArgs == ["/Applications/VideoPaper.app/Contents/MacOS/VideoPaper", "--background"])
 
         try manager.setEnabled(false)
         #expect(manager.isEnabled == false)

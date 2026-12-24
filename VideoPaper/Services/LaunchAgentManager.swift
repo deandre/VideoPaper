@@ -49,7 +49,7 @@ struct LaunchAgentManager: Sendable {
 
             let plist: [String: Any] = [
                 "Label": Self.label,
-                "ProgramArguments": [executableURL.path],
+                "ProgramArguments": [executableURL.path, "--background"],
                 "RunAtLoad": true,
                 "ProcessType": "Interactive"
             ]
@@ -60,5 +60,18 @@ struct LaunchAgentManager: Sendable {
                 try fm.removeItem(at: plistURL)
             }
         }
+    }
+
+    /// Ensures an already-enabled LaunchAgent plist includes `--background` and the current executable path.
+    func refreshIfEnabled() throws {
+        guard isEnabled else { return }
+        let expectedArgs = [executablePathProvider().path, "--background"]
+        if let data = try? Data(contentsOf: plistURL),
+           let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let currentArgs = dict["ProgramArguments"] as? [String],
+           currentArgs == expectedArgs {
+            return
+        }
+        try setEnabled(true)
     }
 }

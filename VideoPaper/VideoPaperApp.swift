@@ -11,9 +11,14 @@ final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
     static weak var sharedCoordinator: WallpaperCoordinator?
     static var openMainWindowAction: (() -> Void)?
 
+    private var windowCloseObserver: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         ProcessInfo.processInfo.disableAutomaticTermination("VideoPaper stays resident in the menu bar")
+        installWindowCloseObserver()
+
         guard let coordinator = Self.sharedCoordinator else { return }
+        coordinator.refreshLaunchAgentIfNeeded()
         Task { @MainActor in
             await coordinator.loadIfNeeded()
         }
@@ -24,7 +29,7 @@ final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        let hasMainWindow = sender.windows.contains { $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) }
+        let hasMainWindow = sender.windows.contains { Self.isMainAppWindow($0) && ($0.isVisible || $0.isMiniaturized) }
         if !hasMainWindow {
             Self.openMainWindowAction?()
         }
@@ -32,8 +37,49 @@ final class VideoPaperAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+            self.windowCloseObserver = nil
+        }
         Self.sharedCoordinator?.cancelActiveImport()
         Self.sharedCoordinator?.shutdownDesktopPlayback()
+    }
+
+    static func isMainAppWindow(_ window: NSWindow) -> Bool {
+        window.canBecomeMain && window.sheetParent == nil && window.level == .normal
+    }
+
+    private func installWindowCloseObserver() {
+        guard windowCloseObserver == nil else { return }
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let closingWindow = notification.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                guard Self.isMainAppWindow(closingWindow) else { return }
+                let closingID = ObjectIdentifier(closingWindow)
+                Self.scheduleAccessoryPolicyIfNoMainWindows(excluding: closingID)
+            }
+        }
+    }
+
+    static func scheduleAccessoryPolicyIfNoMainWindows(excluding closingID: ObjectIdentifier? = nil) {
+        // Wait one runloop turn so AppKit finishes ordering out the closing window.
+        DispatchQueue.main.async {
+            let hasOtherMainWindow = NSApp.windows.contains { window in
+                if let closingID, ObjectIdentifier(window) == closingID {
+                    return false
+                }
+                return isMainAppWindow(window) && (window.isVisible || window.isMiniaturized)
+            }
+            guard !hasOtherMainWindow else { return }
+            NSApp.setActivationPolicy(.accessory)
+            DispatchQueue.main.async {
+                sharedCoordinator?.ensureDesktopWindowsVisible()
+            }
+        }
     }
 }
 
@@ -43,11 +89,13 @@ struct VideoPaperApp: App {
     @Environment(\.openWindow) private var openWindow
 
     private let isRunningTests: Bool
+    private let isBackgroundLaunch: Bool
     @State private var coordinator: WallpaperCoordinator?
 
     init() {
         let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         self.isRunningTests = runningTests
+        self.isBackgroundLaunch = CommandLine.arguments.contains("--background")
         if runningTests {
             self._coordinator = State(initialValue: nil)
         } else {
@@ -65,25 +113,35 @@ struct VideoPaperApp: App {
             } else if let coordinator {
                 ContentView(coordinator: coordinator)
                     .onAppear {
-                        VideoPaperAppDelegate.openMainWindowAction = { [openWindow] in
-                            Self.bringMainWindowToFront(openWindow: openWindow)
+                        registerOpenMainWindowAction()
+                        if NSApp.activationPolicy() != .regular {
+                            NSApp.setActivationPolicy(.regular)
+                            DispatchQueue.main.async {
+                                NSApp.activate()
+                            }
                         }
+                    }
+                    .onDisappear {
+                        VideoPaperAppDelegate.scheduleAccessoryPolicyIfNoMainWindows()
                     }
             }
         }
         .defaultSize(width: 860, height: 560)
+        .defaultLaunchBehavior(isBackgroundLaunch ? .suppressed : .automatic)
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
 
-        MenuBarExtra(
-            "VideoPaper",
-            systemImage: coordinator?.isDesktopActivelyPlaying == true ? "play.rectangle.fill" : "film.stack",
-            isInserted: .constant(!isRunningTests)
-        ) {
+        MenuBarExtra(isInserted: .constant(!isRunningTests)) {
             if let coordinator {
                 menuBarContent(coordinator: coordinator)
             }
+        } label: {
+            Image(systemName: coordinator?.isDesktopActivelyPlaying == true ? "play.rectangle.fill" : "film.stack")
+                .accessibilityLabel("VideoPaper")
+                .onAppear {
+                    registerOpenMainWindowAction()
+                }
         }
     }
 
@@ -173,13 +231,22 @@ struct VideoPaperApp: App {
         .keyboardShortcut("q")
     }
 
+    private func registerOpenMainWindowAction() {
+        VideoPaperAppDelegate.openMainWindowAction = { [openWindow] in
+            Self.bringMainWindowToFront(openWindow: openWindow)
+        }
+    }
+
     private func openMainWindow() {
         Self.bringMainWindowToFront(openWindow: openWindow)
     }
 
     @MainActor
     private static func bringMainWindowToFront(openWindow: OpenWindowAction) {
-        if let existing = NSApp.windows.first(where: { $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) }) {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if let existing = NSApp.windows.first(where: { VideoPaperAppDelegate.isMainAppWindow($0) && ($0.isVisible || $0.isMiniaturized) }) {
             if existing.isMiniaturized {
                 existing.deminiaturize(nil)
             }
@@ -187,6 +254,14 @@ struct VideoPaperApp: App {
         } else {
             openWindow(id: "main")
         }
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
+        // Follow up on the next runloop turn after WindowServer finishes promoting to .regular
+        // and MenuBarExtra finishes closing its tracking session.
+        DispatchQueue.main.async {
+            NSApp.activate()
+            if let mainWindow = NSApp.windows.first(where: { VideoPaperAppDelegate.isMainAppWindow($0) && $0.isVisible }) {
+                mainWindow.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 }

@@ -204,6 +204,14 @@ final class WallpaperCoordinator {
         }
     }
 
+    func refreshLaunchAgentIfNeeded() {
+        try? launchAgentManager.refreshIfEnabled()
+    }
+
+    func ensureDesktopWindowsVisible() {
+        desktopPlayback.ensureWindowsVisible()
+    }
+
     func shutdownDesktopPlayback() {
         policyMonitor?.stop()
         desktopPlayback.stop()

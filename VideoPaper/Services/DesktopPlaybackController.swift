@@ -12,6 +12,7 @@ import CoreGraphics
 protocol DesktopPlaybackControlling: AnyObject {
     func start(videoURL: URL, revision: Int)
     func setPlaying(_ shouldPlay: Bool)
+    func ensureWindowsVisible()
     func stop()
 }
 
@@ -146,6 +147,13 @@ final class DesktopPlaybackController: DesktopPlaybackControlling {
         } else {
             queuePlayer.pause()
             endPlaybackActivity()
+        }
+    }
+
+    func ensureWindowsVisible() {
+        guard !windowsByDisplayID.isEmpty else { return }
+        for window in windowsByDisplayID.values {
+            window.orderFrontRegardless()
         }
     }
 
