@@ -152,7 +152,7 @@ struct YouTubeDownloadServiceTests {
 
         let browsers = YouTubeCookieSource.discoverInstalledBrowsers(heliumRootURL: tempRoot)
         let heliumPersonal = try #require(browsers.first { $0.label == "Helium (Personal)" })
-        #expect(heliumPersonal.id == "chromium:\(p3.path)")
+        #expect(heliumPersonal.id == "helium:\(p3.path)")
         // Profile 4 has no Cookies file so it should be skipped
         #expect(!browsers.contains { $0.label == "Helium (Work)" })
     }

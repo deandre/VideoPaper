@@ -105,7 +105,7 @@ enum YouTubeCookieSource: Sendable, Codable, Equatable, Hashable {
                 }
                 let displayName = (meta["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let label = (displayName?.isEmpty == false) ? "Helium (\(displayName!))" : "Helium (\(folder))"
-                return (id: "chromium:\(profileDir.path)", label: label)
+                return (id: "helium:\(profileDir.path)", label: label)
             }
             .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
             result.append(contentsOf: discovered)
@@ -140,6 +140,13 @@ final class YouTubeCookieSettingsStore {
     func load() -> YouTubeCookieSource {
         if let data = userDefaults.data(forKey: Self.key),
            let decoded = try? JSONDecoder().decode(YouTubeCookieSource.self, from: data) {
+            if case .browser(let spec) = decoded,
+               spec.hasPrefix("chromium:"),
+               spec.contains("net.imput.helium") {
+                let migrated = YouTubeCookieSource.browser("helium:" + spec.dropFirst("chromium:".count))
+                save(migrated)
+                return migrated
+            }
             return decoded
         }
         let defaultCookiesPath = FileManager.default.homeDirectoryForCurrentUser
@@ -379,6 +386,13 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
             throw YouTubeDownloadError.ytDlpNotInstalled
         }
 
+        let (cookieArgs, ephemeralCookieFile) = try await resolveCookieArguments(for: cookieSource)
+        defer {
+            if let ephemeralCookieFile {
+                try? FileManager.default.removeItem(at: ephemeralCookieFile)
+            }
+        }
+
         var args = [
             "--dump-single-json",
             "--no-playlist",
@@ -386,7 +400,7 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
             "--skip-download",
             "--color", "never"
         ]
-        args.append(contentsOf: cookieSource.ytDlpArguments)
+        args.append(contentsOf: cookieArgs)
         args.append(url.absoluteString)
 
         let result = try await runProcess(
@@ -417,6 +431,13 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         let template = outputDirectory.appending(path: "source.%(ext)s").path
 
+        let (cookieArgs, ephemeralCookieFile) = try await resolveCookieArguments(for: cookieSource)
+        defer {
+            if let ephemeralCookieFile {
+                try? FileManager.default.removeItem(at: ephemeralCookieFile)
+            }
+        }
+
         var args = [
             "--no-playlist",
             "--newline",
@@ -425,7 +446,7 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
             "-f", Self.formatSelector(maxHeight: maxHeight),
             "-o", template
         ]
-        args.append(contentsOf: cookieSource.ytDlpArguments)
+        args.append(contentsOf: cookieArgs)
         if let ffmpeg = locateFFmpeg() {
             args.append(contentsOf: ["--ffmpeg-location", ffmpeg.deletingLastPathComponent().path])
         }
@@ -515,6 +536,17 @@ struct YouTubeDownloadService: YouTubeDownloading, Sendable {
         }
 
         return NormalizedVideo(url: normalizedURL, wasPreTrimmed: preTrimmed)
+    }
+
+    private func resolveCookieArguments(for cookieSource: YouTubeCookieSource) async throws -> ([String], URL?) {
+        if case .browser(let spec) = cookieSource, spec.hasPrefix("helium:") {
+            let profilePath = String(spec.dropFirst("helium:".count))
+            let tempFile = FileManager.default.temporaryDirectory
+                .appending(path: "videopaper-helium-cookies-\(UUID().uuidString).txt")
+            try await HeliumCookieExporter.exportYouTubeCookies(fromProfilePath: profilePath, to: tempFile)
+            return (["--cookies", tempFile.path], tempFile)
+        }
+        return (cookieSource.ytDlpArguments, nil)
     }
 
     private func canAVAssetReaderDecode(url: URL) async -> Bool {
